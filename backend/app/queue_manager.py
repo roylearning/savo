@@ -1,0 +1,177 @@
+"""
+Asynchronous queue manager for coordinating background downloads,
+concurrency control, stage transitions, and WebSocket event broadcasting.
+"""
+import asyncio
+import logging
+from typing import Dict, Set, Any, Optional
+from datetime import datetime, timezone
+from fastapi import WebSocket
+
+from .config import settings_manager
+from .database import DownloadRepository
+from .engine import engine_service
+
+logger = logging.getLogger("queue_manager")
+
+
+class QueueManager:
+    def __init__(self):
+        self._active_tasks: Dict[str, asyncio.Task] = {}
+        self._ws_clients: Set[WebSocket] = set()
+        self._worker_task: Optional[asyncio.Task] = None
+        self._running = False
+
+    async def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._worker_task = asyncio.create_task(self._worker_loop())
+        logger.info("QueueManager background worker started.")
+
+    async def stop(self):
+        self._running = False
+        if self._worker_task:
+            self._worker_task.cancel()
+        for task in self._active_tasks.values():
+            task.cancel()
+        self._active_tasks.clear()
+
+    async def register_ws(self, ws: WebSocket):
+        await ws.accept()
+        self._ws_clients.add(ws)
+
+    def unregister_ws(self, ws: WebSocket):
+        self._ws_clients.discard(ws)
+
+    async def broadcast(self, event_type: str, data: Any):
+        if not self._ws_clients:
+            return
+        dead = []
+        payload = {"type": event_type, "data": data}
+        for ws in self._ws_clients:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws_clients.discard(ws)
+
+    async def _worker_loop(self):
+        while self._running:
+            try:
+                settings = settings_manager.get_all()
+                max_concurrent = settings.get("max_concurrent_downloads", 2)
+
+                finished = [d_id for d_id, t in self._active_tasks.items() if t.done()]
+                for d_id in finished:
+                    self._active_tasks.pop(d_id, None)
+
+                if len(self._active_tasks) < max_concurrent:
+                    queue = DownloadRepository.get_queue()
+                    queued_items = [item for item in queue if item["status"] == "queued"]
+
+                    for item in queued_items:
+                        if len(self._active_tasks) >= max_concurrent:
+                            break
+                        item_id = item["id"]
+                        if item_id not in self._active_tasks:
+                            task = asyncio.create_task(self._process_download(item))
+                            self._active_tasks[item_id] = task
+
+            except Exception as e:
+                logger.error(f"Error in queue worker loop: {e}")
+
+            await asyncio.sleep(0.5)
+
+    async def _process_download(self, item: Dict[str, Any]):
+        item_id = item["id"]
+        url = item["url"]
+        quality = item["selected_quality"]
+        mode = item["download_mode"]
+        audio_fmt = item.get("audio_format", "mp3")
+
+        def on_progress(pct: float, speed: str, eta: str, dl_str: str, total_str: str):
+            DownloadRepository.update_progress(
+                item_id=item_id,
+                progress_percent=pct,
+                speed=speed,
+                eta=eta,
+                downloaded_size_str=dl_str,
+                total_size_str=total_str,
+                status="downloading"
+            )
+            asyncio.create_task(self.broadcast("download_progress", {
+                "id": item_id,
+                "progress_percent": pct,
+                "speed": speed,
+                "eta": eta,
+                "downloaded_size_str": dl_str,
+                "total_size_str": total_str,
+                "status": "downloading"
+            }))
+
+        def on_stage(stage_name: str, message: str):
+            DownloadRepository.add_log_and_stage(item_id, stage_name, message, status="downloading")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            asyncio.create_task(self.broadcast("download_stage", {
+                "id": item_id,
+                "stage": stage_name,
+                "status": "downloading",
+                "log": {
+                    "timestamp": now_iso,
+                    "stage": stage_name,
+                    "message": message
+                }
+            }))
+
+        try:
+            on_stage("preparing", "Worker picked up task from queue. Preparing yt-dlp execution...")
+            output_path, file_size = await engine_service.execute_download(
+                download_id=item_id,
+                url=url,
+                selected_quality=quality,
+                download_mode=mode,
+                audio_format=audio_fmt,
+                on_progress=on_progress,
+                on_stage=on_stage
+            )
+            DownloadRepository.mark_completed(item_id, output_path, file_size)
+            await self.broadcast("download_completed", {
+                "id": item_id,
+                "output_path": output_path,
+                "file_size": file_size,
+                "stage": "completed",
+                "status": "completed"
+            })
+        except asyncio.CancelledError:
+            DownloadRepository.mark_cancelled(item_id)
+            await self.broadcast("download_cancelled", {"id": item_id, "status": "cancelled", "stage": "cancelled"})
+        except Exception as e:
+            err_msg = str(e)
+            if "cancelled" in err_msg.lower():
+                DownloadRepository.mark_cancelled(item_id)
+                await self.broadcast("download_cancelled", {"id": item_id, "status": "cancelled", "stage": "cancelled"})
+            else:
+                DownloadRepository.mark_failed(item_id, err_msg)
+                await self.broadcast("download_failed", {"id": item_id, "error": err_msg, "status": "failed", "stage": "failed"})
+
+    async def cancel(self, download_id: str) -> bool:
+        engine_service.cancel_download(download_id)
+        task = self._active_tasks.pop(download_id, None)
+        if task:
+            task.cancel()
+        DownloadRepository.mark_cancelled(download_id)
+        await self.broadcast("download_cancelled", {"id": download_id, "status": "cancelled", "stage": "cancelled"})
+        return True
+
+    async def retry(self, download_id: str) -> bool:
+        item = DownloadRepository.get_by_id(download_id)
+        if not item:
+            return False
+        DownloadRepository.reset_status(download_id, "queued")
+        await self.broadcast("download_status", {"id": download_id, "status": "queued", "stage": "request_received"})
+        return True
+
+
+queue_manager = QueueManager()

@@ -1,0 +1,123 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { DownloadItem, ActivityLog } from '../types';
+import { api } from '../api';
+
+export function useDownloads() {
+  const [queue, setQueue] = useState<DownloadItem[]>([]);
+  const [history, setHistory] = useState<DownloadItem[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const refreshAll = useCallback(async () => {
+    try {
+      const [queueData, historyData] = await Promise.all([
+        api.getQueue(),
+        api.getHistory()
+      ]);
+      setQueue(queueData);
+      setHistory(historyData);
+    } catch (err) {
+      console.error('Failed to refresh downloads data:', err);
+    }
+  }, []);
+
+  // WebSocket Connection
+  useEffect(() => {
+    let reconnectTimeout: any;
+
+    const connectWs = () => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/api/ws`;
+
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setWsConnected(true);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const message = JSON.parse(event.data);
+          const { type, data } = message;
+
+          if (type === 'download_progress') {
+            setQueue((prev) =>
+              prev.map((item) =>
+                item.id === data.id
+                  ? {
+                      ...item,
+                      progress_percent: data.progress_percent,
+                      speed: data.speed,
+                      eta: data.eta,
+                      downloaded_size_str: data.downloaded_size_str || item.downloaded_size_str,
+                      total_size_str: data.total_size_str || item.total_size_str,
+                      status: data.status || item.status
+                    }
+                  : item
+              )
+            );
+          } else if (type === 'download_stage') {
+            setQueue((prev) =>
+              prev.map((item) => {
+                if (item.id !== data.id) return item;
+                const newLog: ActivityLog = data.log;
+                const existingLogs = item.logs || [];
+                const updatedLogs = [...existingLogs, newLog];
+                return {
+                  ...item,
+                  stage: data.stage || item.stage,
+                  status: data.status || item.status,
+                  logs: updatedLogs
+                };
+              })
+            );
+          } else if (
+            type === 'download_queued' ||
+            type === 'download_completed' ||
+            type === 'download_failed' ||
+            type === 'download_cancelled' ||
+            type === 'download_status'
+          ) {
+            refreshAll();
+          }
+        } catch (e) {
+          console.error('Error handling WebSocket message:', e);
+        }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        reconnectTimeout = setTimeout(connectWs, 3000);
+      };
+
+      ws.onerror = () => {
+        setWsConnected(false);
+        ws.close();
+      };
+    };
+
+    connectWs();
+    refreshAll();
+
+    // Fast polling fallback to ensure synchronization
+    const pollInterval = setInterval(refreshAll, 1500);
+
+    return () => {
+      clearTimeout(reconnectTimeout);
+      clearInterval(pollInterval);
+      if (wsRef.current) {
+        wsRef.current.close();
+      }
+    };
+  }, [refreshAll]);
+
+  return {
+    queue,
+    history,
+    wsConnected,
+    refreshAll,
+    setQueue,
+    setHistory
+  };
+}
