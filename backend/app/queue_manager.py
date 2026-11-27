@@ -2,6 +2,7 @@
 Asynchronous queue manager for coordinating background downloads,
 concurrency control, stage transitions, and WebSocket event broadcasting.
 """
+import re
 import asyncio
 import logging
 from typing import Dict, Set, Any, Optional
@@ -127,15 +128,64 @@ class QueueManager:
 
         try:
             on_stage("preparing", "Worker picked up task from queue. Preparing yt-dlp execution...")
-            output_path, file_size = await engine_service.execute_download(
-                download_id=item_id,
-                url=url,
-                selected_quality=quality,
-                download_mode=mode,
-                audio_format=audio_fmt,
-                on_progress=on_progress,
-                on_stage=on_stage
-            )
+            if mode in ["clip", "clip_stream_copy", "clip_frame_accurate"]:
+                # Clip cutting operation
+                # Extract clip parameters from log or quality string
+                cut_mode = "stream_copy" if mode == "clip_stream_copy" else "frame_accurate"
+                export_mode = "original"
+                out_fmt = audio_fmt if audio_fmt in ["mp4", "webm"] else "mp4"
+                # Parse start/end from title or logs
+                clip_start = "00:00:00"
+                clip_end = "00:00:30"
+                # Check title format: e.g. "Title [00:00:15 - 00:01:00]"
+                title_str = item.get("title", "")
+                m_title = re.search(r"\[(\d{2}:\d{2}:\d{2})\s*-\s*(\d{2}:\d{2}:\d{2})\]", title_str)
+                if m_title:
+                    clip_start = m_title.group(1)
+                    clip_end = m_title.group(2)
+
+                raw_item = DownloadRepository.get_raw_by_id(item_id)
+                logs = raw_item.get("logs", []) if raw_item else []
+                for entry in logs:
+                    if entry.get("stage") == "clip_parameters":
+                        msg = entry.get("message", "")
+                        m_sec = re.search(r"Clip section:\s*(\S+)\s*to\s*(\S+)\s*\(([^)]+)\)", msg)
+                        if m_sec:
+                            clip_start = m_sec.group(1).strip()
+                            clip_end = m_sec.group(2).strip()
+                            params = [p.strip() for p in m_sec.group(3).split(",")]
+                            if len(params) >= 3:
+                                cut_mode = params[0]
+                                export_mode = params[1]
+                                out_fmt = params[2]
+                            elif len(params) == 2:
+                                cut_mode = params[0]
+                                export_mode = "original"
+                                out_fmt = params[1]
+                        break
+
+                output_path, file_size = await engine_service.execute_clip(
+                    download_id=item_id,
+                    url=url,
+                    start_time=clip_start,
+                    end_time=clip_end,
+                    cut_mode=cut_mode,
+                    export_mode=export_mode,
+                    output_format=out_fmt,
+                    selected_quality=quality,
+                    on_progress=on_progress,
+                    on_stage=on_stage
+                )
+            else:
+                output_path, file_size = await engine_service.execute_download(
+                    download_id=item_id,
+                    url=url,
+                    selected_quality=quality,
+                    download_mode=mode,
+                    audio_format=audio_fmt,
+                    on_progress=on_progress,
+                    on_stage=on_stage
+                )
             DownloadRepository.mark_completed(item_id, output_path, file_size)
             await self.broadcast("download_completed", {
                 "id": item_id,

@@ -8,6 +8,7 @@ import re
 import json
 import queue
 import shutil
+import logging
 import asyncio
 import threading
 import subprocess
@@ -16,6 +17,8 @@ from typing import Dict, Any, List, Optional, Tuple, Callable
 
 from .config import settings_manager, detect_ytdlp_path, detect_ffmpeg_path, detect_node_path
 from .schemas import ResolutionOption, VideoMetadataResponse
+
+logger = logging.getLogger("savo.engine")
 
 
 def resolve_command_prefix(ytdlp_path: str) -> List[str]:
@@ -66,6 +69,148 @@ def resolve_ffmpeg_path(ffmpeg_path: str) -> Optional[str]:
     if detected:
         return detected
     return None
+
+
+def probe_media_metadata(file_path: Union[str, Path]) -> Dict[str, Any]:
+    """
+    Extracts deep media metadata using ffprobe:
+    Container, video/audio codecs, width, height, fps, pix_fmt, duration,
+    and HDR / Dolby Vision characteristics.
+    """
+    settings = settings_manager.get_all()
+    ffmpeg_bin = resolve_ffmpeg_path(settings.get("ffmpeg_path"))
+    ffprobe_bin = None
+    if ffmpeg_bin:
+        candidate = Path(ffmpeg_bin).parent / ("ffprobe.exe" if sys.platform == "win32" else "ffprobe")
+        if candidate.is_file():
+            ffprobe_bin = str(candidate)
+    if not ffprobe_bin:
+        ffprobe_bin = shutil.which("ffprobe") or shutil.which("ffprobe.exe") or "ffprobe"
+
+    target_file = Path(file_path).resolve()
+    if not target_file.exists():
+        raise FileNotFoundError(f"Media file not found for inspection: {target_file}")
+
+    cmd = [
+        ffprobe_bin,
+        "-v", "error",
+        "-show_format",
+        "-show_streams",
+        "-print_format", "json",
+        str(target_file)
+    ]
+
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"FFprobe inspection failed: {res.stderr.strip()}")
+        data = json.loads(res.stdout)
+    except Exception as e:
+        logger.error(f"Error probing media metadata on {target_file}: {e}")
+        return {
+            "container": target_file.suffix.lstrip(".").lower(),
+            "width": None,
+            "height": None,
+            "resolution": "Unknown",
+            "vcodec": "unknown",
+            "acodec": "none",
+            "fps": None,
+            "pix_fmt": "unknown",
+            "duration": 0.0,
+            "has_audio": False,
+            "is_hdr": False,
+            "hdr_type": "SDR",
+            "color_transfer": "unknown",
+            "color_space": "unknown",
+            "color_primaries": "unknown",
+            "file_size": target_file.stat().st_size if target_file.exists() else 0
+        }
+
+    fmt = data.get("format", {})
+    streams = data.get("streams", [])
+
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    width = v_stream.get("width") if v_stream else None
+    height = v_stream.get("height") if v_stream else None
+    resolution = f"{width}x{height}" if width and height else "Unknown"
+
+    fps_val = None
+    if v_stream and v_stream.get("r_frame_rate"):
+        r_fr = v_stream.get("r_frame_rate")
+        try:
+            if "/" in r_fr:
+                num, den = r_fr.split("/")
+                fps_val = round(float(num) / float(den), 2)
+            else:
+                fps_val = round(float(r_fr), 2)
+        except Exception:
+            fps_val = None
+
+    vcodec = v_stream.get("codec_name", "unknown") if v_stream else "none"
+    acodec = a_stream.get("codec_name", "none") if a_stream else "none"
+    pix_fmt = v_stream.get("pix_fmt", "unknown") if v_stream else "unknown"
+
+    try:
+        duration_sec = float(fmt.get("duration") or (v_stream.get("duration") if v_stream else 0) or 0.0)
+    except (ValueError, TypeError):
+        duration_sec = 0.0
+
+    color_transfer = v_stream.get("color_transfer", "") if v_stream else ""
+    color_space = v_stream.get("color_space", "") if v_stream else ""
+    color_primaries = v_stream.get("color_primaries", "") if v_stream else ""
+    side_data_list = v_stream.get("side_data_list", []) if v_stream else []
+
+    is_dovi = any("DOVI" in str(sd.get("side_data_type", "")) for sd in side_data_list)
+    is_hdr10 = color_transfer == "smpte2084" or any("Mastering display" in str(sd.get("side_data_type", "")) for sd in side_data_list)
+    is_hlg = color_transfer == "arib-std-b67"
+    is_bt2020 = "bt2020" in color_primaries.lower() or "bt2020" in color_space.lower()
+
+    if is_dovi:
+        hdr_type = "Dolby Vision"
+        is_hdr = True
+    elif is_hdr10:
+        hdr_type = "HDR10"
+        is_hdr = True
+    elif is_hlg:
+        hdr_type = "HLG"
+        is_hdr = True
+    elif is_bt2020 or ("10" in pix_fmt):
+        hdr_type = "Wide Gamut / 10-bit HDR"
+        is_hdr = True
+    else:
+        hdr_type = "SDR"
+        is_hdr = False
+
+    container = fmt.get("format_name", target_file.suffix.lstrip(".").lower())
+
+    return {
+        "container": container,
+        "width": width,
+        "height": height,
+        "resolution": resolution,
+        "vcodec": vcodec,
+        "acodec": acodec,
+        "fps": fps_val,
+        "pix_fmt": pix_fmt,
+        "duration": duration_sec,
+        "has_audio": bool(a_stream),
+        "is_hdr": is_hdr,
+        "hdr_type": hdr_type,
+        "color_transfer": color_transfer,
+        "color_space": color_space,
+        "color_primaries": color_primaries,
+        "file_size": target_file.stat().st_size if target_file.exists() else 0
+    }
 
 
 class EngineService:
@@ -310,6 +455,8 @@ class EngineService:
             "--no-playlist",
             "-o", output_template,
             "--no-mtime",
+            "--max-filesize", "4G",
+            "--match-filters", "!is_live",
             # Standard custom progress template for 100% predictable parsing
             "--progress-template", "download-progress:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
         ])
@@ -495,6 +642,322 @@ class EngineService:
             raise RuntimeError("Download finished but final output media file could not be verified on disk.")
 
         file_size = output_path.stat().st_size
+        return (str(output_path), file_size)
+
+    async def execute_clip(self, download_id: str, url: str, start_time: str, end_time: str,
+                           cut_mode: str = "frame_accurate",
+                           export_mode: str = "original",
+                           output_format: str = "mp4",
+                           selected_quality: str = "best",
+                           on_progress: Optional[Callable[[float, str, str, str, str], None]] = None,
+                           on_stage: Optional[Callable[[str, str], None]] = None) -> Tuple[str, int]:
+        """
+        Executes precision section cutting using yt-dlp --download-sections and FFmpeg.
+        Supports:
+          - Mode 1: Pure Stream Copy (Original Quality, zero re-encoding, maximum speed).
+          - Mode 2: Frame-Accurate Cutting (Forces keyframes at cut boundaries).
+          - Dual Export: Original Quality (stream preservation) vs Universal Compatibility (H.264/AAC MP4).
+        """
+        settings = settings_manager.get_all()
+        ytdlp_cmd = resolve_command_prefix(settings["ytdlp_path"])
+        ffmpeg_bin = resolve_ffmpeg_path(settings["ffmpeg_path"])
+
+        base_download_dir = Path(settings["download_dir"])
+        target_dir = base_download_dir / "Clips"
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        is_universal = (export_mode.lower().strip() == "universal")
+        ext = "webm" if output_format.lower() == "webm" and not is_universal else "mp4"
+        suffix_tag = " [clip-%(id)s] [compat-tmp].%(ext)s" if is_universal else " [clip-%(id)s].%(ext)s"
+        output_template = str(target_dir / f"%(title).150B{suffix_tag}")
+
+        # Format download-sections parameter: e.g. "*00:01:30-00:02:45"
+        clean_start = start_time.strip().lstrip("*")
+        clean_end = end_time.strip().lstrip("*")
+        section_spec = f"*{clean_start}-{clean_end}"
+
+        args = list(ytdlp_cmd)
+        args.extend([
+            "--newline",
+            "--no-playlist",
+            "-o", output_template,
+            "--no-mtime",
+            "--max-filesize", "4G",
+            "--download-sections", section_spec,
+            "--progress-template", "download-progress:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+        ])
+
+        if ffmpeg_bin:
+            args.extend(["--ffmpeg-location", ffmpeg_bin])
+
+        if on_stage:
+            on_stage("preparing", f"Configuring precision section cutter for {clean_start} to {clean_end}...")
+
+        # Select stream resolution
+        if selected_quality == "best":
+            format_selector = "bestvideo+bestaudio/best"
+        else:
+            try:
+                h = int(selected_quality)
+                format_selector = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+            except ValueError:
+                format_selector = "bestvideo+bestaudio/best"
+
+        args.extend(["-f", format_selector])
+
+        # Processing Mode Selection
+        if cut_mode == "stream_copy":
+            # Mode 1: Original Quality / Stream Copy (Keyframe-aligned, 0 re-encoding, maximum speed)
+            if on_stage:
+                on_stage("cutting", "Extracting stream segment using pure stream-copy (zero re-encoding)...")
+            if ext == "webm":
+                args.extend(["--merge-output-format", "webm"])
+            else:
+                args.extend(["--merge-output-format", "mp4"])
+        else:
+            # Mode 2: Frame-Accurate Cutting (Forces keyframes at cut boundaries with FFmpeg)
+            if on_stage:
+                on_stage("cutting", "Extracting frame-accurate section with keyframe boundary correction...")
+            args.append("--force-keyframes-at-cuts")
+            if ext == "webm":
+                args.extend(["--merge-output-format", "webm"])
+            else:
+                args.extend(["--merge-output-format", "mp4"])
+
+        args.append(url)
+
+        # Execute subprocess
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        )
+        self._active_processes[download_id] = proc
+
+        line_queue: queue.Queue = queue.Queue()
+        stderr_lines: List[str] = []
+
+        def stdout_reader():
+            try:
+                for line in iter(proc.stdout.readline, ''):
+                    line_queue.put(line)
+            except Exception:
+                pass
+            finally:
+                proc.stdout.close()
+
+        def stderr_reader():
+            try:
+                for line in iter(proc.stderr.readline, ''):
+                    stderr_lines.append(line)
+            except Exception:
+                pass
+            finally:
+                proc.stderr.close()
+
+        t_out = threading.Thread(target=stdout_reader, daemon=True)
+        t_err = threading.Thread(target=stderr_reader, daemon=True)
+        t_out.start()
+        t_err.start()
+
+        final_dest: Optional[str] = None
+        has_started_merging = False
+
+        dest_re = re.compile(r"\[(?:download|Merger|ExtractAudio|VideoConvertor)\]\s+Destination:\s+(.+)")
+        already_re = re.compile(r"\[download\]\s+(.+)\s+has already been downloaded")
+        merge_re = re.compile(r"\[Merger\]\s+Merging formats into\s+(.+)")
+        custom_progress_re = re.compile(
+            r"download-progress:\s*(\d+(?:\.\d+)?)%\s*\|\s*([^|]+)\|\s*([^|]+)\|\s*([^|]+)\|\s*(\S+)"
+        )
+        progress_re = re.compile(
+            r"\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*(\d+(?:\.\d+)?[kMGTP]?i?B)\s+at\s+(\d+(?:\.\d+)?[kMGTP]?i?B/s)\s+ETA\s+(\S+)"
+        )
+
+        try:
+            while proc.poll() is None or not line_queue.empty():
+                try:
+                    while True:
+                        raw_line = line_queue.get_nowait()
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+
+                        m_dest = dest_re.search(line)
+                        if m_dest:
+                            final_dest = m_dest.group(1).strip()
+                            if on_stage:
+                                on_stage("writing_clip", f"Writing clip file: {Path(final_dest).name}")
+
+                        m_already = already_re.search(line)
+                        if m_already:
+                            final_dest = m_already.group(1).strip()
+                            if on_stage:
+                                on_stage("saving", f"Clip file already present: {Path(final_dest).name}")
+
+                        m_merge = merge_re.search(line)
+                        if m_merge and not has_started_merging:
+                            has_started_merging = True
+                            if on_stage:
+                                on_stage("merging", "Merging trimmed audio/video streams with FFmpeg...")
+
+                        m_cp = custom_progress_re.search(line)
+                        if m_cp and on_progress:
+                            pct = float(m_cp.group(1))
+                            dl_size = m_cp.group(2).strip()
+                            total_size = m_cp.group(3).strip()
+                            speed = m_cp.group(4).strip()
+                            eta = m_cp.group(5).strip()
+                            on_progress(pct, speed, eta, dl_size, total_size)
+                            continue
+
+                        m_prog = progress_re.search(line)
+                        if m_prog and on_progress:
+                            pct = float(m_prog.group(1))
+                            total_size = m_prog.group(2).strip()
+                            speed = m_prog.group(3).strip()
+                            eta = m_prog.group(4).strip()
+                            on_progress(pct, speed, eta, "", total_size)
+
+                except queue.Empty:
+                    await asyncio.sleep(0.04)
+
+        finally:
+            self._active_processes.pop(download_id, None)
+
+        if proc.returncode != 0:
+            err_msg = "".join(stderr_lines).strip() or "Clip cutter process exited with error."
+            raise RuntimeError(err_msg)
+
+        if on_stage:
+            on_stage("saving", "Verifying clip integrity and finalizing output...")
+
+        output_path: Optional[Path] = None
+        if final_dest and Path(final_dest).exists():
+            output_path = Path(final_dest)
+        else:
+            files = [f for f in target_dir.glob("*") if not f.name.endswith(".part") and not f.name.endswith(".ytdl")]
+            if files:
+                output_path = max(files, key=lambda f: f.stat().st_mtime)
+
+        if not output_path or not output_path.exists():
+            raise RuntimeError("Clip cutter finished but output file could not be verified on disk.")
+
+        if is_universal:
+            intermediate_file = output_path
+            clean_stem = intermediate_file.stem.replace(" [compat-tmp]", "")
+            final_universal_path = target_dir / f"{clean_stem} [universal].mp4"
+            if final_universal_path == intermediate_file:
+                final_universal_path = target_dir / f"{clean_stem}_universal.mp4"
+
+            try:
+                if on_stage:
+                    on_stage("inspecting", "Inspecting downloaded streams and color space with FFprobe...")
+                source_meta = probe_media_metadata(intermediate_file)
+
+                # Determine Tone Mapping vs SDR
+                if source_meta.get("is_hdr"):
+                    hdr_t = source_meta.get("hdr_type", "HDR")
+                    ct = source_meta.get("color_transfer") or "PQ/HLG"
+                    if on_stage:
+                        on_stage("transcoding", f"HDR source detected ({hdr_t}, {ct}). Tone mapping to compatible 8-bit SDR BT.709 H.264 (CRF 19)...")
+                    vf_filter = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=reinhard:param=0.8:desat=0.5,zscale=t=bt709:m=bt709:r=limited,format=yuv420p"
+                else:
+                    if on_stage:
+                        on_stage("transcoding", "Transcoding clip to Universal MP4 (H.264/AAC, yuv420p, +faststart)...")
+                    vf_filter = "format=yuv420p"
+
+                # Audio Stream handling
+                if source_meta.get("has_audio"):
+                    if source_meta.get("acodec") == "aac":
+                        audio_cmd = ["-c:a", "copy"]
+                    else:
+                        audio_cmd = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+                else:
+                    audio_cmd = ["-an"]
+
+                transcode_cmd = [
+                    ffmpeg_bin or "ffmpeg",
+                    "-y",
+                    "-i", str(intermediate_file),
+                    "-vf", vf_filter,
+                    "-c:v", "libx264",
+                    "-crf", "19",
+                    "-preset", "medium",
+                    *audio_cmd,
+                    "-movflags", "+faststart",
+                    str(final_universal_path)
+                ]
+
+                proc_transcode = subprocess.Popen(
+                    transcode_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                )
+                self._active_processes[download_id] = proc_transcode
+                st_out, st_err = proc_transcode.communicate()
+
+                # Fallback if zscale filter fails
+                if proc_transcode.returncode != 0 and "zscale" in vf_filter:
+                    logger.warning("Zscale filter unavailable or errored; applying standard tone mapping fallback...")
+                    if on_stage:
+                        on_stage("transcoding", "Applying standard tone mapping fallback...")
+                    fallback_cmd = [
+                        ffmpeg_bin or "ffmpeg",
+                        "-y",
+                        "-i", str(intermediate_file),
+                        "-vf", "tonemap=clip,format=yuv420p",
+                        "-c:v", "libx264",
+                        "-crf", "19",
+                        "-preset", "medium",
+                        *audio_cmd,
+                        "-movflags", "+faststart",
+                        str(final_universal_path)
+                    ]
+                    proc_fallback = subprocess.Popen(
+                        fallback_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                    )
+                    self._active_processes[download_id] = proc_fallback
+                    st_out, st_err = proc_fallback.communicate()
+                    proc_transcode = proc_fallback
+
+                if proc_transcode.returncode != 0:
+                    err_msg = (st_err or "").strip()[-400:] or "FFmpeg transcode failed."
+                    raise RuntimeError(f"Universal Compatibility transcode error: {err_msg}")
+
+                output_path = final_universal_path
+
+            finally:
+                self._active_processes.pop(download_id, None)
+                try:
+                    if intermediate_file.exists():
+                        intermediate_file.unlink()
+                except Exception as e:
+                    logger.warning(f"Could not delete temporary clip {intermediate_file}: {e}")
+
+            file_size = output_path.stat().st_size
+            final_meta = probe_media_metadata(output_path)
+            if on_stage:
+                on_stage("verified", f"Universal Compatibility verified: {final_meta['resolution']} @ {final_meta['fps']}fps | H.264/{final_meta['acodec']} | pix_fmt: {final_meta['pix_fmt']} | MP4 (+faststart)")
+
+        else:
+            file_size = output_path.stat().st_size
+            orig_meta = probe_media_metadata(output_path)
+            if on_stage:
+                on_stage("verified", f"Original Quality clip verified: {orig_meta['resolution']} @ {orig_meta['fps']}fps | Codec: {orig_meta['vcodec']}/{orig_meta['acodec']} | Container: {orig_meta['container']} | HDR: {orig_meta['hdr_type']}")
+
         return (str(output_path), file_size)
 
 

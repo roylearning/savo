@@ -3,16 +3,19 @@ SAVO — Universal Media Downloader
 FastAPI Application Entry Point
 """
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
+from typing import Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from .database import init_db
+from .database import init_db, SessionRepository
 from .queue_manager import queue_manager
-from .routers import analyze, downloads, history, settings, system
+from .routers import analyze, downloads, history, settings, system, auth, admin, clips
+from .security import SAVO_MAX_BODY_BYTES, is_auth_enabled, verify_api_key
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 
@@ -34,18 +37,50 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Dynamic CORS configuration
+default_origins = [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "https://roylearning.github.io",
+]
+env_origins = os.environ.get("CORS_ORIGINS", "")
+if env_origins:
+    if env_origins.strip() == "*":
+        allowed_origins = ["*"]
+    else:
+        for orig in env_origins.split(","):
+            cleaned = orig.strip()
+            if cleaned and cleaned not in default_origins:
+                default_origins.append(cleaned)
+        allowed_origins = default_origins
+else:
+    allowed_origins = default_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:8000",
-        "http://localhost:8000",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173"
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Enforce request payload size limit to prevent Denial of Service
+@app.middleware("http")
+async def limit_request_size(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > SAVO_MAX_BODY_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Payload Too Large: Request body exceeds 1 MB limit."}
+                )
+        except ValueError:
+            pass
+    return await call_next(request)
+
 
 # Lightweight health probe endpoint
 @app.get("/health")
@@ -53,15 +88,35 @@ def health():
     return {"status": "ok"}
 
 # Mount API routers
+app.include_router(auth.router)
 app.include_router(analyze.router)
 app.include_router(downloads.router)
 app.include_router(history.router)
 app.include_router(settings.router)
 app.include_router(system.router)
+app.include_router(admin.router)
+app.include_router(clips.router)
 
 
 @app.websocket("/api/ws")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(
+    websocket: WebSocket,
+    api_key: Optional[str] = None,
+    token: Optional[str] = None,
+    session_token: Optional[str] = None
+):
+    if is_auth_enabled():
+        header_key = websocket.headers.get("x-savo-api-key")
+        cookie_session = websocket.cookies.get("savo_session")
+        t = token or session_token or cookie_session
+        is_valid_session = bool(t and SessionRepository.get(t))
+        cred = api_key or header_key
+        is_master = verify_api_key(cred)
+
+        if not is_master and not is_valid_session:
+            await websocket.close(code=4401, reason="Unauthorized: Valid account session or API secret required")
+            return
+
     await queue_manager.register_ws(websocket)
     try:
         while True:

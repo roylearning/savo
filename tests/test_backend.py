@@ -15,6 +15,7 @@ from backend.app.routers.analyze import is_valid_url
 from backend.app.routers.downloads import get_queue
 from backend.app.routers.history import get_history
 from backend.app.schemas import TestPathsRequest
+from backend.app.database import DownloadRepository
 
 print("1. Testing SPA index.html serving...")
 res = serve_index()
@@ -54,9 +55,9 @@ assert is_valid_url("file:///etc/passwd") is False
 print("✓ URL security validator correctly restricts malicious/invalid schemes!")
 
 print("\n5. Testing Queue and History persistence...")
-queue = get_queue()
+queue = DownloadRepository.get_queue()
 print(f"   Current active queue count: {len(queue)}")
-history = get_history(limit=10, offset=0)
+history = DownloadRepository.get_history(limit=10, offset=0)
 print(f"   Current history count: {len(history)}")
 print("✓ Database repository queries passed!")
 

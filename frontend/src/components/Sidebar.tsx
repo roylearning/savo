@@ -5,31 +5,42 @@ import {
   History,
   Settings,
   HardDrive,
-  FolderOpen
+  FolderOpen,
+  User,
+  ShieldCheck,
+  Scissors
 } from 'lucide-react';
+import { UserProfile, StorageUsage } from '../types';
 
 interface SidebarProps {
   currentTab: string;
   setCurrentTab: (tab: string) => void;
   queueCount: number;
   freeSpaceGb?: number;
+  user: UserProfile | null;
+  storage: StorageUsage | null;
+  onOpenAuthModal: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentTab,
   setCurrentTab,
   queueCount,
-  freeSpaceGb
+  freeSpaceGb,
+  user,
+  storage,
+  onOpenAuthModal
 }) => {
   const navItems = [
     { id: 'analyzer', label: 'Analyzer & Download', icon: PlaySquare },
+    { id: 'cutter', label: 'YouTube Clip Cutter', icon: Scissors },
     { id: 'queue', label: 'Download Queue', icon: Download, badge: queueCount > 0 ? queueCount : null },
-    { id: 'history', label: 'History', icon: History },
-    { id: 'settings', label: 'Settings', icon: Settings },
+    { id: 'history', label: 'History & Storage', icon: History },
+    { id: 'settings', label: user?.role === 'admin' ? 'Settings & System' : 'Preferences', icon: Settings },
   ];
 
   return (
-    <aside className="w-64 bg-studio-900 border-r border-studio-800 flex flex-col justify-between shrink-0 select-none">
+    <aside className="hidden md:flex w-64 bg-studio-900 border-r border-studio-800 flex-col justify-between shrink-0 select-none">
       <div>
         {/* SAVO Brand Header */}
         <div className="p-6 border-b border-studio-800/80">
@@ -85,21 +96,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </nav>
       </div>
 
-      {/* Bottom Storage Info */}
-      <div className="p-4 m-4 rounded-xl glass-card border border-studio-800 text-xs">
-        <div className="flex items-center justify-between text-studio-400 mb-2">
-          <div className="flex items-center gap-1.5">
-            <HardDrive className="w-3.5 h-3.5 text-gold-400" />
-            <span>Disk Free</span>
+      {/* Bottom Storage & User Info */}
+      <div className="p-4 m-4 rounded-xl glass-card border border-studio-800 text-xs space-y-3">
+        {user ? (
+          <div>
+            <div className="flex items-center justify-between text-studio-400 mb-1.5">
+              <div className="flex items-center gap-1.5">
+                <HardDrive className="w-3.5 h-3.5 text-gold-400" />
+                <span>Account Storage</span>
+              </div>
+              <span className="font-mono text-studio-200 font-semibold">
+                {storage ? `${storage.storage_used_gb.toFixed(1)} / ${storage.storage_limit_gb.toFixed(0)} GB` : 'Loading...'}
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-studio-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-gold-600 to-gold-400 rounded-full transition-all duration-500"
+                style={{ width: `${Math.min(100, Math.max(2, storage?.usage_percentage || 0))}%` }}
+              ></div>
+            </div>
+            <p className="mt-1.5 text-[10px] text-studio-500 truncate" title={user.email}>
+              Signed in as {user.email}
+            </p>
           </div>
-          <span className="font-mono text-studio-200 font-semibold">
-            {freeSpaceGb !== undefined ? `${freeSpaceGb} GB` : 'Checking...'}
-          </span>
-        </div>
-        <div className="w-full h-1.5 bg-studio-800 rounded-full overflow-hidden">
-          <div className="h-full bg-gradient-to-r from-gold-600 to-gold-400 rounded-full w-3/4"></div>
-        </div>
-        <p className="mt-2 text-[11px] text-studio-500">Local storage for media downloads</p>
+        ) : (
+          <div>
+            <div className="flex items-center justify-between text-studio-400 mb-2">
+              <div className="flex items-center gap-1.5">
+                <User className="w-3.5 h-3.5 text-gold-400" />
+                <span>Guest Visitor</span>
+              </div>
+            </div>
+            <button
+              onClick={onOpenAuthModal}
+              className="w-full py-2 px-3 rounded-lg bg-gradient-to-r from-gold-500 to-gold-600 text-charcoal-950 text-xs font-bold shadow-md hover:brightness-110 transition-all text-center"
+            >
+              Sign In to Download
+            </button>
+          </div>
+        )}
       </div>
     </aside>
   );

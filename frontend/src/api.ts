@@ -5,10 +5,147 @@ import {
   TestPathsResult,
   SystemStatus,
   DownloadMode,
-  AudioFormat
+  AudioFormat,
+  UserProfile,
+  AuthResponse,
+  StorageUsage,
+  UserSettings,
+  ClipCreateRequest,
+  ClipEstimateResponse
 } from './types';
 
-const API_BASE = '/api';
+export function getApiBaseUrl(): string {
+  // 1. User manual override stored in localStorage
+  try {
+    const custom = localStorage.getItem('savo_api_endpoint');
+    if (custom && custom.trim()) {
+      let clean = custom.trim().replace(/\/+$/, '');
+      if (!clean.endsWith('/api')) {
+        clean = `${clean}/api`;
+      }
+      return clean;
+    }
+  } catch {
+    // localStorage might be unavailable in private browsing
+  }
+
+  // 2. Build-time environment variable
+  const envUrl = import.meta.env.VITE_API_BASE_URL;
+  if (envUrl && typeof envUrl === 'string' && envUrl.trim()) {
+    let clean = envUrl.trim().replace(/\/+$/, '');
+    if (!clean.endsWith('/api')) {
+      clean = `${clean}/api`;
+    }
+    return clean;
+  }
+
+  // 3. Fallback: standard relative /api (local dev or reverse-proxied origin)
+  return '/api';
+}
+
+export function setCustomApiEndpoint(endpoint: string): void {
+  try {
+    if (!endpoint || !endpoint.trim()) {
+      localStorage.removeItem('savo_api_endpoint');
+    } else {
+      localStorage.setItem('savo_api_endpoint', endpoint.trim());
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getCustomApiEndpoint(): string | null {
+  try {
+    return localStorage.getItem('savo_api_endpoint') || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getSessionToken(): string | null {
+  try {
+    return localStorage.getItem('savo_session_token') || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setSessionToken(token: string | null): void {
+  try {
+    if (!token || !token.trim()) {
+      localStorage.removeItem('savo_session_token');
+    } else {
+      localStorage.setItem('savo_session_token', token.trim());
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getApiKey(): string | null {
+  // Master API secrets should NEVER be baked into client build artifacts.
+  // Only runtime user-configured keys stored in the user's private browser session are used.
+  try {
+    const custom = localStorage.getItem('savo_api_key');
+    if (custom && custom.trim()) {
+      return custom.trim();
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+export function setApiKey(key: string): void {
+  try {
+    if (!key || !key.trim()) {
+      localStorage.removeItem('savo_api_key');
+    } else {
+      localStorage.setItem('savo_api_key', key.trim());
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getMediaDownloadUrl(downloadId: string, accessToken?: string | null): string {
+  const base = getApiBaseUrl();
+  const params = new URLSearchParams();
+  if (accessToken && accessToken.trim()) {
+    params.set('token', accessToken.trim());
+  } else {
+    const sessionToken = getSessionToken();
+    if (sessionToken) {
+      params.set('token', sessionToken);
+    } else {
+      const key = getApiKey();
+      if (key) {
+        params.set('api_key', key);
+      }
+    }
+  }
+  const qs = params.toString();
+  return `${base}/downloads/${downloadId}/file${qs ? `?${qs}` : ''}`;
+}
+
+async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const apiKey = getApiKey();
+  const sessionToken = getSessionToken();
+  const headers = new Headers(init.headers || {});
+
+  if (sessionToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${sessionToken}`);
+  }
+  if (sessionToken && !headers.has('X-SAVO-SESSION-TOKEN')) {
+    headers.set('X-SAVO-SESSION-TOKEN', sessionToken);
+  }
+  if (apiKey && !headers.has('X-SAVO-API-KEY')) {
+    headers.set('X-SAVO-API-KEY', apiKey);
+  }
+
+  return fetch(input, { ...init, headers, credentials: 'include' });
+}
 
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -25,8 +162,32 @@ async function handleResponse<T>(res: Response): Promise<T> {
 }
 
 export const api = {
+  getDownloadFileUrl(downloadId: string, accessToken?: string | null): string {
+    return getMediaDownloadUrl(downloadId, accessToken);
+  },
+
+  async checkHealth(targetBase?: string, customKey?: string): Promise<{ ok: boolean; status?: any; error?: string }> {
+    const base = targetBase ? targetBase.replace(/\/+$/, '') : getApiBaseUrl();
+    const healthUrl = base.endsWith('/api') ? `${base.slice(0, -4)}/health` : `${base}/health`;
+    const headers: Record<string, string> = {};
+    const keyToUse = customKey !== undefined ? customKey : getApiKey();
+    if (keyToUse) {
+      headers['X-SAVO-API-KEY'] = keyToUse;
+    }
+    try {
+      const res = await fetch(healthUrl, { method: 'GET', headers, signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const data = await res.json();
+        return { ok: true, status: data };
+      }
+      return { ok: false, error: `HTTP ${res.status}` };
+    } catch (e: any) {
+      return { ok: false, error: e.message || 'Connection refused' };
+    }
+  },
+
   async analyzeUrl(url: string): Promise<VideoMetadata> {
-    const res = await fetch(`${API_BASE}/analyze`, {
+    const res = await authFetch(`${getApiBaseUrl()}/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url })
@@ -44,7 +205,7 @@ export const api = {
     download_mode: DownloadMode;
     audio_format: AudioFormat;
   }): Promise<DownloadItem> {
-    const res = await fetch(`${API_BASE}/downloads`, {
+    const res = await authFetch(`${getApiBaseUrl()}/downloads`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -53,50 +214,50 @@ export const api = {
   },
 
   async getQueue(): Promise<DownloadItem[]> {
-    const res = await fetch(`${API_BASE}/downloads`);
+    const res = await authFetch(`${getApiBaseUrl()}/downloads`);
     return handleResponse<DownloadItem[]>(res);
   },
 
   async cancelDownload(id: string): Promise<{ success: boolean; id: string }> {
-    const res = await fetch(`${API_BASE}/downloads/${id}/cancel`, {
+    const res = await authFetch(`${getApiBaseUrl()}/downloads/${id}/cancel`, {
       method: 'POST'
     });
     return handleResponse(res);
   },
 
   async retryDownload(id: string): Promise<{ success: boolean; id: string }> {
-    const res = await fetch(`${API_BASE}/downloads/${id}/retry`, {
+    const res = await authFetch(`${getApiBaseUrl()}/downloads/${id}/retry`, {
       method: 'POST'
     });
     return handleResponse(res);
   },
 
   async getHistory(limit = 50, offset = 0): Promise<DownloadItem[]> {
-    const res = await fetch(`${API_BASE}/history?limit=${limit}&offset=${offset}`);
+    const res = await authFetch(`${getApiBaseUrl()}/history?limit=${limit}&offset=${offset}`);
     return handleResponse<DownloadItem[]>(res);
   },
 
   async deleteHistoryItem(id: string, deleteFile = false): Promise<{ success: boolean; deleted_from_disk: boolean }> {
-    const res = await fetch(`${API_BASE}/history/${id}?delete_file=${deleteFile}`, {
+    const res = await authFetch(`${getApiBaseUrl()}/history/${id}?delete_file=${deleteFile}`, {
       method: 'DELETE'
     });
     return handleResponse(res);
   },
 
   async openDownloadFolder(id: string): Promise<{ success: boolean; path: string }> {
-    const res = await fetch(`${API_BASE}/history/${id}/open-folder`, {
+    const res = await authFetch(`${getApiBaseUrl()}/history/${id}/open-folder`, {
       method: 'POST'
     });
     return handleResponse(res);
   },
 
   async getSettings(): Promise<Settings> {
-    const res = await fetch(`${API_BASE}/settings`);
+    const res = await authFetch(`${getApiBaseUrl()}/settings`);
     return handleResponse<Settings>(res);
   },
 
   async updateSettings(settings: Partial<Settings>): Promise<Settings> {
-    const res = await fetch(`${API_BASE}/settings`, {
+    const res = await authFetch(`${getApiBaseUrl()}/settings`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settings)
@@ -109,7 +270,7 @@ export const api = {
     ffmpeg_path?: string;
     node_path?: string;
   }): Promise<TestPathsResult> {
-    const res = await fetch(`${API_BASE}/settings/test-paths`, {
+    const res = await authFetch(`${getApiBaseUrl()}/settings/test-paths`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(paths)
@@ -118,7 +279,114 @@ export const api = {
   },
 
   async getSystemStatus(): Promise<SystemStatus> {
-    const res = await fetch(`${API_BASE}/system/status`);
+    const res = await authFetch(`${getApiBaseUrl()}/system/status`);
     return handleResponse<SystemStatus>(res);
+  },
+
+  // Account Authentication API
+  async register(data: { email: string; password: string }): Promise<AuthResponse> {
+    const res = await authFetch(`${getApiBaseUrl()}/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    const authData = await handleResponse<AuthResponse>(res);
+    setSessionToken(authData.token);
+    return authData;
+  },
+
+  async login(data: { email: string; password: string }): Promise<AuthResponse> {
+    const res = await authFetch(`${getApiBaseUrl()}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    const authData = await handleResponse<AuthResponse>(res);
+    setSessionToken(authData.token);
+    return authData;
+  },
+
+  async logout(): Promise<void> {
+    try {
+      await authFetch(`${getApiBaseUrl()}/auth/logout`, { method: 'POST' });
+    } finally {
+      setSessionToken(null);
+    }
+  },
+
+  async getMe(): Promise<UserProfile> {
+    const res = await authFetch(`${getApiBaseUrl()}/auth/me`);
+    return handleResponse<UserProfile>(res);
+  },
+
+  async getStorageUsage(): Promise<StorageUsage> {
+    const res = await authFetch(`${getApiBaseUrl()}/auth/storage`);
+    return handleResponse<StorageUsage>(res);
+  },
+
+  async getUserSettings(): Promise<UserSettings> {
+    const res = await authFetch(`${getApiBaseUrl()}/user/settings`);
+    return handleResponse<UserSettings>(res);
+  },
+
+  async updateUserSettings(settings: Partial<UserSettings>): Promise<UserSettings> {
+    const res = await authFetch(`${getApiBaseUrl()}/user/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings)
+    });
+    return handleResponse<UserSettings>(res);
+  },
+
+  // Admin Routes (for Server Admins)
+  async getAdminSettings(): Promise<Settings> {
+    const res = await authFetch(`${getApiBaseUrl()}/admin/settings`);
+    return handleResponse<Settings>(res);
+  },
+
+  async updateAdminSettings(settings: Partial<Settings>): Promise<Settings> {
+    const res = await authFetch(`${getApiBaseUrl()}/admin/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings)
+    });
+    return handleResponse<Settings>(res);
+  },
+
+  async testAdminPaths(paths: {
+    ytdlp_path?: string;
+    ffmpeg_path?: string;
+    node_path?: string;
+  }): Promise<TestPathsResult> {
+    const res = await authFetch(`${getApiBaseUrl()}/admin/test-paths`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(paths)
+    });
+    return handleResponse<TestPathsResult>(res);
+  },
+
+  async getAdminSystemStatus(): Promise<SystemStatus> {
+    const res = await authFetch(`${getApiBaseUrl()}/admin/system/status`);
+    return handleResponse<SystemStatus>(res);
+  },
+
+  // YouTube Clip Cutter Endpoints
+  async validateClip(data: ClipCreateRequest): Promise<ClipEstimateResponse> {
+    const res = await authFetch(`${getApiBaseUrl()}/clips/validate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    return handleResponse<ClipEstimateResponse>(res);
+  },
+
+  async createClip(data: ClipCreateRequest): Promise<DownloadItem> {
+    const res = await authFetch(`${getApiBaseUrl()}/clips/cut`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    return handleResponse<DownloadItem>(res);
   }
 };

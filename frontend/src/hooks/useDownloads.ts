@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { DownloadItem, ActivityLog } from '../types';
-import { api } from '../api';
+import { api, getApiBaseUrl, getApiKey } from '../api';
 
 export function useDownloads() {
   const [queue, setQueue] = useState<DownloadItem[]>([]);
@@ -26,75 +26,94 @@ export function useDownloads() {
     let reconnectTimeout: any;
 
     const connectWs = () => {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/api/ws`;
+      const base = getApiBaseUrl();
+      let wsUrl: string;
 
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
+      if (base.startsWith('http://') || base.startsWith('https://')) {
+        const wsProto = base.startsWith('https://') ? 'wss:' : 'ws:';
+        const hostAndPath = base.replace(/^https?:\/\//, '');
+        wsUrl = `${wsProto}//${hostAndPath}/ws`;
+      } else {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsUrl = `${protocol}//${window.location.host}${base}/ws`;
+      }
 
-      ws.onopen = () => {
-        setWsConnected(true);
-      };
+      const key = getApiKey();
+      if (key) {
+        wsUrl += `${wsUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(key)}`;
+      }
 
-      ws.onmessage = (event) => {
-        try {
-          const message = JSON.parse(event.data);
-          const { type, data } = message;
+      try {
+        const ws = new WebSocket(wsUrl);
+        wsRef.current = ws;
 
-          if (type === 'download_progress') {
-            setQueue((prev) =>
-              prev.map((item) =>
-                item.id === data.id
-                  ? {
-                      ...item,
-                      progress_percent: data.progress_percent,
-                      speed: data.speed,
-                      eta: data.eta,
-                      downloaded_size_str: data.downloaded_size_str || item.downloaded_size_str,
-                      total_size_str: data.total_size_str || item.total_size_str,
-                      status: data.status || item.status
-                    }
-                  : item
-              )
-            );
-          } else if (type === 'download_stage') {
-            setQueue((prev) =>
-              prev.map((item) => {
-                if (item.id !== data.id) return item;
-                const newLog: ActivityLog = data.log;
-                const existingLogs = item.logs || [];
-                const updatedLogs = [...existingLogs, newLog];
-                return {
-                  ...item,
-                  stage: data.stage || item.stage,
-                  status: data.status || item.status,
-                  logs: updatedLogs
-                };
-              })
-            );
-          } else if (
-            type === 'download_queued' ||
-            type === 'download_completed' ||
-            type === 'download_failed' ||
-            type === 'download_cancelled' ||
-            type === 'download_status'
-          ) {
-            refreshAll();
+        ws.onopen = () => {
+          setWsConnected(true);
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const message = JSON.parse(event.data);
+            const { type, data } = message;
+
+            if (type === 'download_progress') {
+              setQueue((prev) =>
+                prev.map((item) =>
+                  item.id === data.id
+                    ? {
+                        ...item,
+                        progress_percent: data.progress_percent,
+                        speed: data.speed,
+                        eta: data.eta,
+                        downloaded_size_str: data.downloaded_size_str || item.downloaded_size_str,
+                        total_size_str: data.total_size_str || item.total_size_str,
+                        status: data.status || item.status
+                      }
+                    : item
+                )
+              );
+            } else if (type === 'download_stage') {
+              setQueue((prev) =>
+                prev.map((item) => {
+                  if (item.id !== data.id) return item;
+                  const newLog: ActivityLog = data.log;
+                  const existingLogs = item.logs || [];
+                  const updatedLogs = [...existingLogs, newLog];
+                  return {
+                    ...item,
+                    stage: data.stage || item.stage,
+                    status: data.status || item.status,
+                    logs: updatedLogs
+                  };
+                })
+              );
+            } else if (
+              type === 'download_queued' ||
+              type === 'download_completed' ||
+              type === 'download_failed' ||
+              type === 'download_cancelled' ||
+              type === 'download_status'
+            ) {
+              refreshAll();
+            }
+          } catch (e) {
+            console.error('Error handling WebSocket message:', e);
           }
-        } catch (e) {
-          console.error('Error handling WebSocket message:', e);
-        }
-      };
+        };
 
-      ws.onclose = () => {
-        setWsConnected(false);
-        reconnectTimeout = setTimeout(connectWs, 3000);
-      };
+        ws.onclose = () => {
+          setWsConnected(false);
+          reconnectTimeout = setTimeout(connectWs, 3000);
+        };
 
-      ws.onerror = () => {
+        ws.onerror = () => {
+          setWsConnected(false);
+          ws.close();
+        };
+      } catch (err) {
         setWsConnected(false);
-        ws.close();
-      };
+        reconnectTimeout = setTimeout(connectWs, 5000);
+      }
     };
 
     connectWs();

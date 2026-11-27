@@ -13,7 +13,8 @@ import {
   AlertTriangle,
   RotateCcw,
   CheckCircle2,
-  FileText
+  FileText,
+  Download
 } from 'lucide-react';
 import { DownloadItem } from '../types';
 import { api } from '../api';
@@ -232,11 +233,21 @@ export const DownloadHistory: React.FC<DownloadHistoryProps> = ({
                 </div>
 
                 {/* Action Buttons */}
-                <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
+                <div className="flex flex-wrap items-center gap-2 shrink-0 self-end md:self-center">
+                  <a
+                    href={api.getDownloadFileUrl(item.id, item.access_token)}
+                    download
+                    className="px-3.5 py-2 rounded-xl bg-gold-500/15 hover:bg-gold-500/25 border border-gold-500/40 text-xs font-semibold text-gold-300 hover:text-gold-200 flex items-center gap-1.5 transition-all shadow-sm"
+                    title="Download file directly to this device"
+                  >
+                    <Download className="w-4 h-4 text-gold-400" />
+                    <span>Save to Device</span>
+                  </a>
+
                   <button
                     onClick={() => handleOpenFolder(item.id)}
-                    className="px-3.5 py-2 rounded-xl bg-studio-800 hover:bg-studio-750 border border-gold-500/25 hover:border-gold-500/50 text-xs font-semibold text-gold-300 hover:text-gold-200 flex items-center gap-1.5 transition-all shadow-sm"
-                    title="Reveal file in Windows Explorer"
+                    className="px-3.5 py-2 rounded-xl bg-studio-800 hover:bg-studio-750 border border-gold-500/25 hover:border-gold-500/50 text-xs font-semibold text-gold-300 hover:text-gold-200 flex items-center gap-1.5 transition-all shadow-sm hidden sm:flex"
+                    title="Reveal file in Windows Explorer (Local Only)"
                   >
                     <FolderOpen className="w-4 h-4 text-gold-400" />
                     <span>Open Folder</span>

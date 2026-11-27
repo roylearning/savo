@@ -3,17 +3,19 @@ Router for system diagnostics and hardware/environment checks.
 """
 import shutil
 from pathlib import Path
-from fastapi import APIRouter
+from typing import Dict, Any
+from fastapi import APIRouter, Depends
 
 from ..schemas import SystemStatusResponse
 from ..config import settings_manager
 from ..engine import engine_service
+from ..auth import require_admin_user
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
 
 @router.get("/status", response_model=SystemStatusResponse)
-def get_system_status():
+def get_system_status(_admin: Dict[str, Any] = Depends(require_admin_user)):
     settings = settings_manager.get_all()
     bin_test = engine_service.test_binaries()
 
@@ -22,7 +24,7 @@ def get_system_status():
 
     free_gb = 0.0
     try:
-        total, used, free = shutil.disk_usage("C:\\")
+        total, used, free = shutil.disk_usage(str(dl_path if exists else Path.home()))
         free_gb = round(free / (1024 ** 3), 2)
     except Exception:
         pass

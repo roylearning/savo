@@ -1,0 +1,25 @@
+services:
+  savo-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: savo-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - SAVO_API_KEY=${SAVO_API_KEY:-}
+      - CORS_ORIGINS=https://roylearning.github.io,http://localhost:5173,http://127.0.0.1:8000
+      - SAVO_DOWNLOAD_DIR=/app/downloads
+      - SAVO_RATE_LIMIT_PER_MINUTE=${SAVO_RATE_LIMIT_PER_MINUTE:-60}
+      - SAVO_MAX_DURATION_SECONDS=${SAVO_MAX_DURATION_SECONDS:-14400}
+      - SAVO_MAX_QUEUE_ITEMS=${SAVO_MAX_QUEUE_ITEMS:-50}
+      - HOST=0.0.0.0
+      - PORT=8000
+    volumes:
+      - savo-downloads:/app/downloads
+      - savo-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  savo-downloads:
+  savo-data:

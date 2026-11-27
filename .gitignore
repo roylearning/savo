@@ -36,6 +36,8 @@ venv.bak/
 *.sqlite3
 *.sqlite
 app_data.db
+app_data.db.bak
+*.bak
 downloads.db
 .server.pid
 

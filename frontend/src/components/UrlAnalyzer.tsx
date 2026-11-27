@@ -69,7 +69,7 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({ onDownloadStarted }) =
           <label className="block text-sm font-semibold text-studio-200">
             Universal Media URL
           </label>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
             <div className="relative flex-1">
               <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-studio-500">
                 <Search className="w-4 h-4 text-gold-400/60" />
@@ -108,7 +108,7 @@ export const UrlAnalyzer: React.FC<UrlAnalyzerProps> = ({ onDownloadStarted }) =
             <button
               type="submit"
               disabled={analyzing || !url.trim()}
-              className="px-6 py-3 rounded-xl bg-gradient-to-r from-gold-500 via-gold-400 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-charcoal-950 font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 shadow-lg shadow-gold-500/20 transition-all shrink-0 cursor-pointer"
+              className="w-full sm:w-auto px-6 py-3 rounded-xl bg-gradient-to-r from-gold-500 via-gold-400 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-charcoal-950 font-bold text-sm disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 shadow-lg shadow-gold-500/20 transition-all shrink-0 cursor-pointer"
             >
               {analyzing ? (
                 <>

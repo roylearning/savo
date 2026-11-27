@@ -53,6 +53,7 @@ export interface DownloadItem {
   total_bytes: number;
   downloaded_bytes: number;
   output_path?: string | null;
+  access_token?: string | null;
   file_size: number;
   error_message?: string | null;
   logs?: ActivityLog[];
@@ -93,4 +94,66 @@ export interface SystemStatus {
   download_dir: string;
   download_dir_exists: boolean;
   free_disk_space_gb: number;
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  role: 'user' | 'admin';
+  storage_limit_bytes: number;
+  storage_used_bytes: number;
+  created_at: string;
+}
+
+export interface AuthResponse {
+  user: UserProfile;
+  token: string;
+  expires_at: number;
+}
+
+export interface StorageUsage {
+  storage_limit_bytes: number;
+  storage_used_bytes: number;
+  storage_remaining_bytes: number;
+  storage_limit_gb: number;
+  storage_used_gb: number;
+  usage_percentage: number;
+  percent_used: number;
+  total_files: number;
+}
+
+export interface UserSettings {
+  default_quality: string;
+  default_mode: DownloadMode;
+  default_audio_format: AudioFormat;
+}
+
+export type CutMode = 'stream_copy' | 'frame_accurate';
+export type ExportMode = 'original' | 'universal';
+
+export interface ClipCreateRequest {
+  url: string;
+  title?: string;
+  uploader?: string;
+  duration?: number | string;
+  thumbnail?: string;
+  start_time: string;
+  end_time: string;
+  cut_mode: CutMode;
+  export_mode?: ExportMode;
+  output_format: 'mp4' | 'webm';
+  selected_quality: string;
+}
+
+export interface ClipEstimateResponse {
+  start_seconds: number;
+  end_seconds: number;
+  duration_seconds: number;
+  duration_formatted: string;
+  cut_mode: CutMode;
+  export_mode?: ExportMode;
+  output_format: string;
+  is_valid: boolean;
+  validation_error?: string | null;
+  export_note?: string | null;
 }

@@ -319,8 +319,20 @@ export const DownloadQueue: React.FC<DownloadQueueProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3 shrink-0 self-end sm:self-center">
+                <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-center">
                   {getStatusBadge(item)}
+
+                  {item.status === 'completed' && (
+                    <a
+                      href={api.getDownloadFileUrl(item.id, item.access_token)}
+                      download
+                      className="px-3 py-1.5 rounded-lg bg-gold-500/20 hover:bg-gold-500/30 border border-gold-500/40 text-xs font-semibold text-gold-300 hover:text-gold-200 flex items-center gap-1.5 transition-all shadow-sm"
+                      title="Download file directly to this device"
+                    >
+                      <Download className="w-3.5 h-3.5 text-gold-400" />
+                      <span>Save to Device</span>
+                    </a>
+                  )}
 
                   {item.status === 'downloading' || item.status === 'queued' || item.status === 'processing' ? (
                     <button
