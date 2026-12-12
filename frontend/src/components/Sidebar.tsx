@@ -33,7 +33,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const navItems = [
     { id: 'analyzer', label: 'Analyzer & Download', icon: PlaySquare },
-    { id: 'cutter', label: 'YouTube Clip Cutter', icon: Scissors },
+    { id: 'cutter', label: 'Clip Cutter', icon: Scissors },
     { id: 'queue', label: 'Download Queue', icon: Download, badge: queueCount > 0 ? queueCount : null },
     { id: 'history', label: 'History & Storage', icon: History },
     { id: 'settings', label: user?.role === 'admin' ? 'Settings & System' : 'Preferences', icon: Settings },

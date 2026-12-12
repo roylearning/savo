@@ -64,10 +64,10 @@ assert (frontend_dist / "index.html").exists()
 js_files = list((frontend_dist / "assets").glob("index-*.js"))
 assert len(js_files) > 0, "Production JS bundle missing"
 bundle_content = js_files[0].read_text(encoding="utf-8")
-assert "YouTube Clip Cutter" in bundle_content, "Clip Cutter label missing in compiled JS"
+assert "Clip Cutter" in bundle_content, "Clip Cutter label missing in compiled JS"
 assert "Mode 1: Pure Stream Copy" in bundle_content, "Mode 1 description missing in compiled JS"
 assert "Mode 2: Frame-Accurate Cutting" in bundle_content, "Mode 2 description missing in compiled JS"
-print("✓ Confirmed YouTube Clip Cutter Studio is compiled into production bundle.")
+print("✓ Confirmed Clip Cutter is compiled into production bundle.")
 
 # Verify standard navigation endpoints are uninhibited
 res_status = client.get("/api/system/status", headers=auth_headers)

@@ -5,6 +5,7 @@ import os
 import sys
 import shutil
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -101,10 +102,14 @@ class SettingsManager:
         self.db_path = db_path
         self._init_settings_table()
 
+    @contextmanager
     def _get_connection(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def _init_settings_table(self):
         with self._get_connection() as conn:

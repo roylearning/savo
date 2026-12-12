@@ -19,11 +19,12 @@ router = APIRouter(prefix="/api/history", tags=["history"])
 def get_history(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    category: Optional[str] = Query(None, description="Category filter: clips, audio, videos"),
     user: Dict[str, Any] = Depends(require_current_user)
 ):
-    """Retrieve completed/failed download history owned strictly by the authenticated user."""
+    """Retrieve completed/failed download history owned strictly by the authenticated user with optional category filtering."""
     user_id = None if user.get("role") == "admin" and user.get("id") == "admin_master" else user["id"]
-    return DownloadRepository.get_history(user_id=user_id, limit=limit, offset=offset)
+    return DownloadRepository.get_history(user_id=user_id, limit=limit, offset=offset, category=category)
 
 
 @router.delete("/{download_id}")

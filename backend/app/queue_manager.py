@@ -3,6 +3,7 @@ Asynchronous queue manager for coordinating background downloads,
 concurrency control, stage transitions, and WebSocket event broadcasting.
 """
 import re
+import time
 import asyncio
 import logging
 from typing import Dict, Set, Any, Optional
@@ -10,7 +11,7 @@ from datetime import datetime, timezone
 from fastapi import WebSocket
 
 from .config import settings_manager
-from .database import DownloadRepository
+from .database import DownloadRepository, SessionRepository
 from .engine import engine_service
 
 logger = logging.getLogger("queue_manager")
@@ -22,11 +23,33 @@ class QueueManager:
         self._ws_clients: Set[WebSocket] = set()
         self._worker_task: Optional[asyncio.Task] = None
         self._running = False
+        self._wake_event = asyncio.Event()
+
+    def notify(self):
+        """Signals the worker loop to process queue immediately."""
+        self._wake_event.set()
 
     async def start(self):
         if self._running:
             return
         self._running = True
+
+        # 1. Stale Job Recovery on startup: reconcile interrupted jobs
+        try:
+            queue_items = DownloadRepository.get_queue()
+            for it in queue_items:
+                if it["status"] in ["downloading", "processing"]:
+                    logger.warning(f"Recovering interrupted job {it['id']} ('{it.get('title')}') -> marking as failed (interrupted by server restart)")
+                    DownloadRepository.mark_failed(it["id"], "Interrupted by server restart or shutdown")
+        except Exception as e:
+            logger.error(f"Error during startup queue recovery: {e}")
+
+        # 2. Cleanup expired sessions
+        try:
+            SessionRepository.cleanup_expired()
+        except Exception as e:
+            logger.error(f"Error cleaning up expired sessions: {e}")
+
         self._worker_task = asyncio.create_task(self._worker_loop())
         logger.info("QueueManager background worker started.")
 
@@ -37,6 +60,12 @@ class QueueManager:
         for task in self._active_tasks.values():
             task.cancel()
         self._active_tasks.clear()
+        for ws in list(self._ws_clients):
+            try:
+                await ws.close(code=1001, reason="Server shutting down")
+            except Exception:
+                pass
+        self._ws_clients.clear()
 
     async def register_ws(self, ws: WebSocket):
         await ws.accept()
@@ -83,7 +112,13 @@ class QueueManager:
             except Exception as e:
                 logger.error(f"Error in queue worker loop: {e}")
 
-            await asyncio.sleep(0.5)
+            # Event-driven sleep: wake up immediately when notify() is called,
+            # or wake up at least once every 5.0s as a fallback sweep
+            try:
+                self._wake_event.clear()
+                await asyncio.wait_for(self._wake_event.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
 
     async def _process_download(self, item: Dict[str, Any]):
         item_id = item["id"]
@@ -92,16 +127,24 @@ class QueueManager:
         mode = item["download_mode"]
         audio_fmt = item.get("audio_format", "mp3")
 
+        last_db_write = 0.0
+
         def on_progress(pct: float, speed: str, eta: str, dl_str: str, total_str: str):
-            DownloadRepository.update_progress(
-                item_id=item_id,
-                progress_percent=pct,
-                speed=speed,
-                eta=eta,
-                downloaded_size_str=dl_str,
-                total_size_str=total_str,
-                status="downloading"
-            )
+            nonlocal last_db_write
+            now = time.time()
+            # Throttle database write to ~1/sec (or on completion/milestones) to prevent disk thrashing
+            if (now - last_db_write >= 1.0) or pct >= 100.0 or pct <= 0.0:
+                last_db_write = now
+                DownloadRepository.update_progress(
+                    item_id=item_id,
+                    progress_percent=pct,
+                    speed=speed,
+                    eta=eta,
+                    downloaded_size_str=dl_str,
+                    total_size_str=total_str,
+                    status="downloading"
+                )
+            # WebSocket broadcasts remain instantaneous for smooth UI updates
             asyncio.create_task(self.broadcast("download_progress", {
                 "id": item_id,
                 "progress_percent": pct,
@@ -128,12 +171,15 @@ class QueueManager:
 
         try:
             on_stage("preparing", "Worker picked up task from queue. Preparing yt-dlp execution...")
-            if mode in ["clip", "clip_stream_copy", "clip_frame_accurate"]:
-                # Clip cutting operation
-                # Extract clip parameters from log or quality string
+            if mode in ["clip", "clip_stream_copy", "clip_frame_accurate", "clip_audio"]:
+                # Clip cutting operation (video or audio-only)
+                media_type = "audio" if mode == "clip_audio" else "video"
                 cut_mode = "stream_copy" if mode == "clip_stream_copy" else "frame_accurate"
                 export_mode = "original"
-                out_fmt = audio_fmt if audio_fmt in ["mp4", "webm"] else "mp4"
+                if media_type == "audio":
+                    out_fmt = audio_fmt if audio_fmt in ["mp3", "m4a", "wav"] else "mp3"
+                else:
+                    out_fmt = audio_fmt if audio_fmt in ["mp4", "webm"] else "mp4"
                 # Parse start/end from title or logs
                 clip_start = "00:00:00"
                 clip_end = "00:00:30"
@@ -154,7 +200,12 @@ class QueueManager:
                             clip_start = m_sec.group(1).strip()
                             clip_end = m_sec.group(2).strip()
                             params = [p.strip() for p in m_sec.group(3).split(",")]
-                            if len(params) >= 3:
+                            if len(params) >= 4:
+                                cut_mode = params[0]
+                                export_mode = params[1]
+                                out_fmt = params[2]
+                                media_type = params[3]
+                            elif len(params) >= 3:
                                 cut_mode = params[0]
                                 export_mode = params[1]
                                 out_fmt = params[2]
@@ -173,6 +224,7 @@ class QueueManager:
                     export_mode=export_mode,
                     output_format=out_fmt,
                     selected_quality=quality,
+                    media_type=media_type,
                     on_progress=on_progress,
                     on_stage=on_stage
                 )
@@ -213,6 +265,7 @@ class QueueManager:
             task.cancel()
         DownloadRepository.mark_cancelled(download_id)
         await self.broadcast("download_cancelled", {"id": download_id, "status": "cancelled", "stage": "cancelled"})
+        self.notify()
         return True
 
     async def retry(self, download_id: str) -> bool:
@@ -221,6 +274,7 @@ class QueueManager:
             return False
         DownloadRepository.reset_status(download_id, "queued")
         await self.broadcast("download_status", {"id": download_id, "status": "queued", "stage": "request_received"})
+        self.notify()
         return True
 
 

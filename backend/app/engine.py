@@ -6,6 +6,7 @@ import os
 import sys
 import re
 import json
+import time
 import queue
 import shutil
 import logging
@@ -13,12 +14,126 @@ import asyncio
 import threading
 import subprocess
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple, Callable
+from typing import Dict, Any, List, Optional, Tuple, Callable, Union, Set
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
 
 from .config import settings_manager, detect_ytdlp_path, detect_ffmpeg_path, detect_node_path
 from .schemas import ResolutionOption, VideoMetadataResponse
 
 logger = logging.getLogger("savo.engine")
+
+
+class WinJobObject:
+    """
+    Encapsulates a Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+    When this job object is closed or terminated, the Windows kernel terminates
+    the entire process tree (including child and grandchild processes such as ffmpeg
+    spawned by yt-dlp) immediately.
+    """
+    def __init__(self):
+        self.handle = None
+        if sys.platform != "win32":
+            return
+        try:
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                logger.warning(f"CreateJobObjectW failed: error {ctypes.get_last_error()}")
+                return
+            self.handle = job
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ('PerProcessUserTimeLimit', wintypes.LARGE_INTEGER),
+                    ('PerJobUserTimeLimit', wintypes.LARGE_INTEGER),
+                    ('LimitFlags', wintypes.DWORD),
+                    ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t),
+                    ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t),
+                    ('PriorityClass', wintypes.DWORD),
+                    ('SchedulingClass', wintypes.DWORD),
+                ]
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ('ReadOperationCount', ctypes.c_uint64),
+                    ('WriteOperationCount', ctypes.c_uint64),
+                    ('OtherOperationCount', ctypes.c_uint64),
+                    ('ReadTransferCount', ctypes.c_uint64),
+                    ('WriteTransferCount', ctypes.c_uint64),
+                    ('OtherTransferCount', ctypes.c_uint64),
+                ]
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ('BasicLimitInformation', JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ('IoInfo', IO_COUNTERS),
+                    ('ProcessMemoryLimit', ctypes.c_size_t),
+                    ('JobMemoryLimit', ctypes.c_size_t),
+                    ('PeakProcessMemoryLimit', ctypes.c_size_t),
+                    ('PeakJobMemoryLimit', ctypes.c_size_t),
+                ]
+
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            # 0x2000 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info.BasicLimitInformation.LimitFlags = 0x2000
+            JobObjectExtendedLimitInformation = 9
+            res = kernel32.SetInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                ctypes.byref(info),
+                ctypes.sizeof(info)
+            )
+            if not res:
+                err = ctypes.get_last_error()
+                logger.warning(f"SetInformationJobObject failed: error {err}")
+                kernel32.CloseHandle(self.handle)
+                self.handle = None
+        except Exception as e:
+            logger.warning(f"Failed to initialize Windows Job Object: {e}")
+            self.handle = None
+
+    def assign_process(self, pid: int) -> bool:
+        if sys.platform != "win32" or not self.handle:
+            return False
+        try:
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            PROCESS_SET_QUOTA = 0x0100
+            PROCESS_TERMINATE = 0x0001
+            h_proc = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
+            if not h_proc:
+                logger.warning(f"OpenProcess({pid}) failed: error {ctypes.get_last_error()}")
+                return False
+            try:
+                ok = bool(kernel32.AssignProcessToJobObject(self.handle, h_proc))
+                if not ok:
+                    logger.warning(f"AssignProcessToJobObject failed for PID {pid}: error {ctypes.get_last_error()}")
+                return ok
+            finally:
+                kernel32.CloseHandle(h_proc)
+        except Exception as e:
+            logger.warning(f"Error assigning PID {pid} to Job Object: {e}")
+            return False
+
+    def terminate(self, exit_code: int = 1):
+        if sys.platform == "win32" and self.handle:
+            try:
+                kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel32.TerminateJobObject(self.handle, exit_code)
+            except Exception as e:
+                logger.warning(f"Error terminating Job Object: {e}")
+
+    def close(self):
+        if sys.platform == "win32" and self.handle:
+            try:
+                kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+                kernel32.CloseHandle(self.handle)
+            except Exception as e:
+                logger.warning(f"Error closing Job Object handle: {e}")
+            finally:
+                self.handle = None
 
 
 def resolve_command_prefix(ytdlp_path: str) -> List[str]:
@@ -165,6 +280,20 @@ def probe_media_metadata(file_path: Union[str, Path]) -> Dict[str, Any]:
     except (ValueError, TypeError):
         duration_sec = 0.0
 
+    # Extract individual stream durations for precision integrity checks
+    v_duration_sec = 0.0
+    a_duration_sec = 0.0
+    if v_stream and v_stream.get("duration"):
+        try:
+            v_duration_sec = float(v_stream.get("duration"))
+        except (ValueError, TypeError):
+            pass
+    if a_stream and a_stream.get("duration"):
+        try:
+            a_duration_sec = float(a_stream.get("duration"))
+        except (ValueError, TypeError):
+            pass
+
     color_transfer = v_stream.get("color_transfer", "") if v_stream else ""
     color_space = v_stream.get("color_space", "") if v_stream else ""
     color_primaries = v_stream.get("color_primaries", "") if v_stream else ""
@@ -203,6 +332,8 @@ def probe_media_metadata(file_path: Union[str, Path]) -> Dict[str, Any]:
         "fps": fps_val,
         "pix_fmt": pix_fmt,
         "duration": duration_sec,
+        "video_duration": v_duration_sec,
+        "audio_duration": a_duration_sec,
         "has_audio": bool(a_stream),
         "is_hdr": is_hdr,
         "hdr_type": hdr_type,
@@ -213,33 +344,205 @@ def probe_media_metadata(file_path: Union[str, Path]) -> Dict[str, Any]:
     }
 
 
+def probe_clip_sync(file_path: Union[str, Path], ffmpeg_path_cfg: str = "ffmpeg") -> Dict[str, Any]:
+    """
+    Inspects video/audio stream start_time, first packet PTS/DTS/flags, and container codecs
+    to detect negative pre-roll, edit-list offsets, or codecs (e.g. AV1/Opus in MP4) that
+    cause A/V desync in Windows Media Player / Media Foundation.
+    """
+    ffprobe_bin = None
+    if ffmpeg_path_cfg:
+        candidate = Path(ffmpeg_path_cfg).parent / "ffprobe.exe"
+        if candidate.is_file():
+            ffprobe_bin = str(candidate)
+    if not ffprobe_bin:
+        ffprobe_bin = shutil.which("ffprobe") or shutil.which("ffprobe.exe") or "ffprobe"
+
+    target_file = Path(file_path).resolve()
+    result: Dict[str, Any] = {
+        "vcodec": "none",
+        "acodec": "none",
+        "has_video": False,
+        "has_audio": False,
+        "v_start_time": None,
+        "a_start_time": None,
+        "v_pkt0_pts": None,
+        "a_pkt0_pts": None,
+        "v_pkt0_flags": "",
+        "a_pkt0_flags": "",
+        "av_offset_sec": 0.0,
+        "has_negative_preroll": False,
+        "needs_sync_fix": False,
+        "reason": "ok",
+    }
+    if not target_file.is_file():
+        return result
+
+    cflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        res_s = subprocess.run(
+            [ffprobe_bin, "-v", "error", "-show_entries", "stream=codec_type,codec_name,start_time", "-of", "json", str(target_file)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=cflags
+        )
+        if res_s.returncode == 0:
+            s_data = json.loads(res_s.stdout or "{}").get("streams", [])
+            vs = next((s for s in s_data if s.get("codec_type") == "video"), None)
+            aus = next((s for s in s_data if s.get("codec_type") == "audio"), None)
+            if vs:
+                result["has_video"] = True
+                result["vcodec"] = (vs.get("codec_name") or "unknown").lower()
+                if vs.get("start_time") not in (None, "N/A"):
+                    result["v_start_time"] = float(vs["start_time"])
+            if aus:
+                result["has_audio"] = True
+                result["acodec"] = (aus.get("codec_name") or "unknown").lower()
+                if aus.get("start_time") not in (None, "N/A"):
+                    result["a_start_time"] = float(aus["start_time"])
+    except Exception as e:
+        logger.debug(f"probe_clip_sync stream probe error: {e}")
+
+    def _first_packet(sel: str) -> Tuple[Optional[float], str]:
+        try:
+            r = subprocess.run(
+                [ffprobe_bin, "-v", "error", "-select_streams", sel, "-show_entries", "packet=pts_time,flags", "-read_intervals", "%+#2", "-of", "json", str(target_file)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=cflags
+            )
+            if r.returncode == 0:
+                pkts = json.loads(r.stdout or "{}").get("packets", [])
+                if pkts:
+                    pts_raw = pkts[0].get("pts_time")
+                    flags = str(pkts[0].get("flags") or "")
+                    pts_val = float(pts_raw) if pts_raw not in (None, "N/A") else None
+                    return pts_val, flags
+        except Exception as exc:
+            logger.debug(f"probe_clip_sync packet({sel}) probe error: {exc}")
+        return None, ""
+
+    if result["has_video"]:
+        vp, vf = _first_packet("v:0")
+        result["v_pkt0_pts"] = vp
+        result["v_pkt0_flags"] = vf
+    if result["has_audio"]:
+        ap, af = _first_packet("a:0")
+        result["a_pkt0_pts"] = ap
+        result["a_pkt0_flags"] = af
+
+    vp0 = result["v_pkt0_pts"]
+    ap0 = result["a_pkt0_pts"]
+    if ap0 is not None and ap0 < -0.08:
+        result["has_negative_preroll"] = True
+    if vp0 is not None and vp0 < -0.08:
+        result["has_negative_preroll"] = True
+    if vp0 is not None and ap0 is not None:
+        result["av_offset_sec"] = round(abs(vp0 - ap0), 4)
+
+    ext = target_file.suffix.lower()
+    if ext == ".mp4" and result["has_video"] and result["has_audio"]:
+        reasons = []
+        if result["has_negative_preroll"]:
+            reasons.append(f"negative_preroll(v={vp0},a={ap0})")
+        if result["av_offset_sec"] > 0.12:
+            reasons.append(f"av_offset={result['av_offset_sec']}s")
+        if "D" in result["v_pkt0_flags"] or "D" in result["a_pkt0_flags"]:
+            reasons.append(f"discard_flags(v={result['v_pkt0_flags']},a={result['a_pkt0_flags']})")
+        if result["vcodec"] not in ("h264", "hevc") or result["acodec"] not in ("aac", "mp3", "alac"):
+            reasons.append(f"wmp_compat_codecs({result['vcodec']}/{result['acodec']})")
+        if reasons:
+            result["needs_sync_fix"] = True
+            result["reason"] = ", ".join(reasons)
+
+    return result
+
+
+def get_subprocess_creationflags() -> int:
+    """Returns creation flags for Windows: no popup window and below normal priority."""
+    flags = 0
+    if sys.platform == "win32":
+        flags |= subprocess.CREATE_NO_WINDOW
+        flags |= subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    return flags
+
+
+def get_optimal_ffmpeg_threads() -> int:
+    """Computes a polite CPU thread count (max 8) so the desktop remains 100% fluid."""
+    cpus = os.cpu_count() or 4
+    return max(1, min(8, cpus - 2 if cpus > 4 else cpus))
+
+
 class EngineService:
     def __init__(self):
         self._active_processes: Dict[str, subprocess.Popen] = {}
+        self._active_jobs: Dict[str, WinJobObject] = {}
+        self._active_temp_files: Dict[str, Set[Path]] = {}
+        self._binary_cache: Optional[Dict[str, Any]] = None
+        self._binary_cache_time: float = 0.0
+
+    def register_job(self, download_id: str, proc: subprocess.Popen, job: Optional[WinJobObject] = None, temp_file: Optional[Path] = None):
+        self._active_processes[download_id] = proc
+        if job:
+            self._active_jobs[download_id] = job
+        if temp_file:
+            if download_id not in self._active_temp_files:
+                self._active_temp_files[download_id] = set()
+            self._active_temp_files[download_id].add(temp_file)
 
     def is_running(self, download_id: str) -> bool:
         return download_id in self._active_processes
 
     def cancel_download(self, download_id: str) -> bool:
         proc = self._active_processes.get(download_id)
-        if not proc:
+        job = self._active_jobs.get(download_id)
+        if not proc and not job:
             return False
+
+        logger.info(f"Terminating download task {download_id} (PID: {proc.pid if proc else 'N/A'})...")
         try:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            # 1. Terminate Job Object first if present (kills entire process tree including ffmpeg children)
+            if job:
+                job.terminate(exit_code=1)
+                job.close()
+
+            # 2. Terminate top-level process
+            if proc:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                except Exception as e:
+                    logger.debug(f"Process termination note: {e}")
+
             return True
-        except Exception:
+        except Exception as e:
+            logger.error(f"Error cancelling download {download_id}: {e}")
             return False
         finally:
+            active_job = self._active_jobs.pop(download_id, None)
+            if active_job:
+                active_job.close()
             self._active_processes.pop(download_id, None)
+            # Safely clean temporary files registered specifically for THIS cancelled job
+            temp_files = self._active_temp_files.pop(download_id, set())
+            for tf in temp_files:
+                try:
+                    if tf.exists() and tf.is_file():
+                        tf.unlink()
+                        logger.info(f"Cleaned job temporary file on cancellation: {tf}")
+                except Exception as e:
+                    logger.debug(f"Could not remove temp file {tf}: {e}")
 
     def test_binaries(self, ytdlp_custom: Optional[str] = None,
                       ffmpeg_custom: Optional[str] = None,
-                      node_custom: Optional[str] = None) -> Dict[str, Any]:
-        """Test the validity and versions of yt-dlp, FFmpeg, and Node.js synchronously."""
+                      node_custom: Optional[str] = None,
+                      force_refresh: bool = False) -> Dict[str, Any]:
+        """Test the validity and versions of yt-dlp, FFmpeg, and Node.js with caching."""
+        now = time.time()
+        if not force_refresh and not ytdlp_custom and not ffmpeg_custom and not node_custom:
+            if self._binary_cache and (now - self._binary_cache_time < 300):
+                return self._binary_cache
+
         settings = settings_manager.get_all()
         ytdlp_target = ytdlp_custom or settings["ytdlp_path"]
         ffmpeg_target = ffmpeg_custom or settings["ffmpeg_path"]
@@ -290,7 +593,19 @@ class EngineService:
         except Exception as e:
             res["node_error"] = str(e)
 
+        if not ytdlp_custom and not ffmpeg_custom and not node_custom:
+            self._binary_cache = res
+            self._binary_cache_time = now
+
         return res
+
+    def _append_ytdlp_runtime_flags(self, args: List[str]) -> None:
+        """Append configured Node.js runtime, EJS solver, and system CA compatibility when needed."""
+        node_bin = detect_node_path()
+        if node_bin:
+            args.extend(["--js-runtimes", f"node:{node_bin}", "--remote-components", "ejs:github"])
+        if os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE"):
+            args.extend(["--compat-options", "no-certifi"])
 
     def analyze_url(self, url: str) -> VideoMetadataResponse:
         """Analyze a video URL and extract accurate format and metadata."""
@@ -308,6 +623,7 @@ class EngineService:
         if ffmpeg_bin:
             args.extend(["--ffmpeg-location", ffmpeg_bin])
 
+        self._append_ytdlp_runtime_flags(args)
         args.append(url)
 
         try:
@@ -337,6 +653,10 @@ class EngineService:
         available_heights = set()
         height_fps_map = {}
         height_size_map = {}
+        source_has_audio = (
+            any(f.get("acodec") and f.get("acodec") != "none" for f in raw_formats)
+            if raw_formats else True
+        )
 
         for f in raw_formats:
             vcodec = f.get("vcodec")
@@ -358,7 +678,7 @@ class EngineService:
             value="best",
             height=max_h,
             fps=height_fps_map.get(max_h) if max_h else None,
-            has_audio=True,
+            has_audio=source_has_audio,
             estimated_size=height_size_map.get(max_h) if max_h else None,
             note="Original streams merged without unnecessary re-encoding"
         ))
@@ -381,21 +701,25 @@ class EngineService:
                         value=str(target_h),
                         height=actual_h,
                         fps=height_fps_map.get(actual_h),
-                        has_audio=True,
+                        has_audio=source_has_audio,
                         estimated_size=height_size_map.get(actual_h),
                         note=None
                     ))
 
-        resolutions.append(ResolutionOption(
-            label="Audio Only (MP3 / M4A / WAV)",
-            value="audio",
-            height=None,
-            fps=None,
-            has_audio=True,
-            note="Extracted audio stream with high fidelity"
-        ))
+        if source_has_audio:
+            resolutions.append(ResolutionOption(
+                label="Audio Only (MP3 / M4A / WAV)",
+                value="audio",
+                height=None,
+                fps=None,
+                has_audio=True,
+                note="Extracted audio stream with high fidelity"
+            ))
 
         duration = info.get("duration")
+        is_live = bool(info.get("is_live"))
+        was_live = bool(info.get("was_live"))
+        live_status = info.get("live_status")
         duration_string = None
         if duration:
             mins, secs = divmod(int(duration), 60)
@@ -404,6 +728,8 @@ class EngineService:
                 duration_string = f"{hours}:{mins:02d}:{secs:02d}"
             else:
                 duration_string = f"{mins}:{secs:02d}"
+        elif is_live:
+            duration_string = "LIVE"
 
         return VideoMetadataResponse(
             id=info.get("id", ""),
@@ -411,8 +737,11 @@ class EngineService:
             title=info.get("title", "Unknown Title"),
             uploader=info.get("uploader") or info.get("channel"),
             channel=info.get("channel"),
-            duration=duration,
+            duration=int(duration) if duration is not None else None,
             duration_string=duration_string,
+            is_live=is_live,
+            was_live=was_live,
+            live_status=live_status,
             thumbnail=info.get("thumbnail"),
             view_count=info.get("view_count"),
             upload_date=info.get("upload_date"),
@@ -457,12 +786,18 @@ class EngineService:
             "--no-mtime",
             "--max-filesize", "4G",
             "--match-filters", "!is_live",
+            "--retries", "10",
+            "--fragment-retries", "10",
+            "--abort-on-unavailable-fragments",
             # Standard custom progress template for 100% predictable parsing
             "--progress-template", "download-progress:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
         ])
 
         if ffmpeg_bin:
             args.extend(["--ffmpeg-location", ffmpeg_bin])
+
+        if os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE"):
+            args.extend(["--compat-options", "no-certifi"])
 
         on_stage("preparing", "Initializing download parameters and streams...")
 
@@ -520,6 +855,11 @@ class EngineService:
         merge_re = re.compile(r"\[Merger\]\s+Merging formats into\s+(.+)")
         convert_re = re.compile(r"\[(?:VideoConvertor|ExtractAudio)\]")
 
+        # Check Node.js runtime
+        node_bin = detect_node_path()
+        if node_bin:
+            args.extend(["--js-runtimes", f"node:{node_bin}"])
+
         proc = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
@@ -527,9 +867,12 @@ class EngineService:
             text=True,
             encoding="utf-8",
             errors="replace",
-            bufsize=1
+            bufsize=1,
+            creationflags=get_subprocess_creationflags()
         )
-        self._active_processes[download_id] = proc
+        job = WinJobObject()
+        job.assign_process(proc.pid)
+        self.register_job(download_id, proc, job=job)
 
         # Thread queue for non-blocking pipe consumption
         line_queue = queue.Queue()
@@ -622,6 +965,9 @@ class EngineService:
                     await asyncio.sleep(0.04)
 
         finally:
+            active_job = self._active_jobs.pop(download_id, None)
+            if active_job:
+                active_job.close()
             self._active_processes.pop(download_id, None)
 
         if proc.returncode != 0:
@@ -641,39 +987,679 @@ class EngineService:
         if not output_path or not output_path.exists():
             raise RuntimeError("Download finished but final output media file could not be verified on disk.")
 
+        # Post-download audio & video integrity verification
+        final_meta = probe_media_metadata(output_path)
+        if download_mode in ["video", "editing"] and final_meta.get("has_audio"):
+            v_dur = final_meta.get("video_duration") or final_meta.get("duration") or 0.0
+            a_dur = final_meta.get("audio_duration") or 0.0
+            if v_dur > 10.0 and a_dur > 0.0:
+                # If audio duration is truncated by more than 10 seconds or 20% compared to video
+                if (v_dur - a_dur) > 10.0 and (a_dur / v_dur) < 0.85:
+                    err = f"Incomplete audio stream detected (video: {v_dur:.1f}s, audio: {a_dur:.1f}s). Download truncated."
+                    logger.error(err)
+                    raise RuntimeError(err)
+
         file_size = output_path.stat().st_size
         return (str(output_path), file_size)
+
+    async def _run_async_ffmpeg(
+        self,
+        download_id: str,
+        cmd_list: List[str],
+        clip_duration: float = 0.0,
+        on_progress: Optional[Callable[[float, str, str, str, str], None]] = None,
+    ) -> Tuple[int, str]:
+        """Executes FFmpeg asynchronously with Win32 Job Object isolation and threaded pipe draining."""
+        ffmpeg_time_re = re.compile(r"time=(\d{2}:\d{2}:\d{2}(?:\.\d+)?)")
+        ffmpeg_speed_re = re.compile(r"speed=\s*([\d\.]+)x")
+        ffmpeg_size_re = re.compile(r"size=\s*(\d+[kMGTP]?i?B)")
+
+        def _parse_sec(ts: str) -> float:
+            try:
+                pts = ts.strip().split(":")
+                if len(pts) == 3:
+                    return float(pts[0]) * 3600 + float(pts[1]) * 60 + float(pts[2])
+                if len(pts) == 2:
+                    return float(pts[0]) * 60 + float(pts[1])
+                return float(pts[0])
+            except Exception:
+                return 0.0
+
+        p = subprocess.Popen(
+            cmd_list,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=get_subprocess_creationflags()
+        )
+        t_job = WinJobObject()
+        t_job.assign_process(p.pid)
+        self.register_job(download_id, p, job=t_job)
+
+        err_lines: List[str] = []
+
+        def r_err():
+            try:
+                for line in iter(p.stderr.readline, ""):
+                    err_lines.append(line)
+                    if on_progress and clip_duration > 0:
+                        m_t = ffmpeg_time_re.search(line)
+                        if m_t:
+                            cur_sec = _parse_sec(m_t.group(1))
+                            pct = round(min(99.0, (cur_sec / clip_duration) * 100), 1)
+                            m_s = ffmpeg_speed_re.search(line)
+                            m_sz = ffmpeg_size_re.search(line)
+                            sp = f"{m_s.group(1)}x" if m_s else "1.0x"
+                            sz = m_sz.group(1) if m_sz else ""
+                            on_progress(pct, sp, "00:00", sz, sz)
+            except Exception:
+                pass
+            finally:
+                try:
+                    p.stderr.close()
+                except Exception:
+                    pass
+
+        def r_out():
+            try:
+                for _ in iter(p.stdout.readline, ""):
+                    pass
+            except Exception:
+                pass
+            finally:
+                try:
+                    p.stdout.close()
+                except Exception:
+                    pass
+
+        t1 = threading.Thread(target=r_err, daemon=True)
+        t2 = threading.Thread(target=r_out, daemon=True)
+        t1.start()
+        t2.start()
+
+        try:
+            while p.poll() is None:
+                await asyncio.sleep(0.04)
+            t1.join(timeout=1.0)
+            t2.join(timeout=1.0)
+            return p.returncode, "".join(err_lines)
+        finally:
+            a_job = self._active_jobs.pop(download_id, None)
+            if a_job:
+                a_job.close()
+            self._active_processes.pop(download_id, None)
+
+    def _has_nvenc(self, ffmpeg_bin: Optional[str]) -> bool:
+        try:
+            res_enc = subprocess.run(
+                [ffmpeg_bin or "ffmpeg", "-encoders"],
+                capture_output=True, text=True, timeout=5,
+                creationflags=get_subprocess_creationflags()
+            )
+            return "h264_nvenc" in (res_enc.stdout or "")
+        except Exception:
+            return False
+
+    async def _normalize_video_clip_av_sync(
+        self,
+        download_id: str,
+        src_path: Path,
+        dst_path: Path,
+        clip_duration: float,
+        source_meta: Dict[str, Any],
+        ffmpeg_bin: Optional[str],
+        scale_to_1080p: bool = False,
+        cq_nvenc: str = "18",
+        crf_x264: str = "18",
+        on_stage: Optional[Callable[[str, str], None]] = None,
+        on_progress: Optional[Callable[[float, str, str, str, str], None]] = None,
+        input_pre_seek: Optional[float] = None,
+        input_fine_seek: Optional[float] = None,
+    ) -> Tuple[int, str]:
+        """
+        Produces a Windows Media Player + VLC synchronized MP4 (H.264 + AAC, CFR, non-negative PTS)
+        using NVENC hardware acceleration when available with automatic libx264 CPU fallback.
+        Never upscales lower-resolution video.
+        """
+        src_w = source_meta.get("width") or 1920
+        src_h = source_meta.get("height") or 1080
+        scale_clause = "scale='min(1920,iw)':-2:flags=lanczos," if (scale_to_1080p and (src_w > 1920 or src_h > 1080)) else ""
+
+        if source_meta.get("is_hdr"):
+            vf_filter = (
+                f"{scale_clause}zscale=t=linear:npl=100,format=gbrpf32le,"
+                "zscale=p=bt709,tonemap=tonemap=reinhard:param=0.8:desat=0.5,"
+                "zscale=t=bt709:m=bt709:r=limited,format=yuv420p"
+            )
+        else:
+            vf_filter = f"{scale_clause}format=yuv420p"
+
+        if source_meta.get("has_audio"):
+            audio_cmd = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-af", "aresample=async=1:first_pts=0"]
+        else:
+            audio_cmd = ["-an"]
+
+        threads_arg = ["-threads", str(get_optimal_ffmpeg_threads())]
+        if input_pre_seek is not None and input_fine_seek is not None:
+            seek_args = [
+                "-fflags", "+genpts",
+                "-ss", f"{input_pre_seek:.3f}",
+                "-i", str(src_path),
+                "-ss", f"{input_fine_seek:.3f}",
+                "-t", f"{clip_duration:.3f}",
+            ]
+        else:
+            sync_info = probe_clip_sync(src_path, ffmpeg_bin or "ffmpeg")
+            if sync_info.get("has_negative_preroll"):
+                seek_args = [
+                    "-fflags", "+genpts",
+                    "-ss", "0.000",
+                    "-i", str(src_path),
+                    "-t", f"{clip_duration:.3f}",
+                ]
+            else:
+                seek_args = ["-fflags", "+genpts", "-i", str(src_path)]
+
+        common_tail = [
+            "-fps_mode", "cfr",
+            *threads_arg,
+            *audio_cmd,
+            "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
+            str(dst_path),
+        ]
+
+        ret_code = -1
+        st_err = ""
+        has_nvenc = self._has_nvenc(ffmpeg_bin)
+
+        if has_nvenc and not source_meta.get("is_hdr"):
+            nvenc_cmd = [
+                ffmpeg_bin or "ffmpeg", "-y", *seek_args,
+                "-vf", vf_filter, "-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq_nvenc,
+                *common_tail,
+            ]
+            try:
+                ret_code, st_err = await self._run_async_ffmpeg(download_id, nvenc_cmd, clip_duration, on_progress)
+            except Exception as e:
+                logger.warning(f"NVENC encoding attempt raised exception: {e}")
+                ret_code = -1
+
+        if ret_code != 0:
+            try:
+                if dst_path.exists():
+                    dst_path.unlink()
+            except Exception:
+                pass
+            cpu_cmd = [
+                ffmpeg_bin or "ffmpeg", "-y", *seek_args,
+                "-vf", vf_filter, "-c:v", "libx264", "-crf", crf_x264, "-preset", "medium",
+                *common_tail,
+            ]
+            ret_code, st_err = await self._run_async_ffmpeg(download_id, cpu_cmd, clip_duration, on_progress)
+
+            if ret_code != 0 and "zscale" in vf_filter:
+                logger.warning("Zscale filter unavailable or errored; applying standard tone mapping fallback...")
+                if on_stage:
+                    on_stage("transcoding", "Applying standard tone mapping fallback...")
+                try:
+                    if dst_path.exists():
+                        dst_path.unlink()
+                except Exception:
+                    pass
+                fallback_cmd = [
+                    ffmpeg_bin or "ffmpeg", "-y", *seek_args,
+                    "-vf", f"{scale_clause}tonemap=clip,format=yuv420p",
+                    "-c:v", "libx264", "-crf", crf_x264, "-preset", "medium",
+                    *common_tail,
+                ]
+                ret_code, st_err = await self._run_async_ffmpeg(download_id, fallback_cmd, clip_duration, on_progress)
+
+        return ret_code, st_err
 
     async def execute_clip(self, download_id: str, url: str, start_time: str, end_time: str,
                            cut_mode: str = "frame_accurate",
                            export_mode: str = "original",
                            output_format: str = "mp4",
                            selected_quality: str = "best",
+                           media_type: str = "video",
                            on_progress: Optional[Callable[[float, str, str, str, str], None]] = None,
                            on_stage: Optional[Callable[[str, str], None]] = None) -> Tuple[str, int]:
         """
-        Executes precision section cutting using yt-dlp --download-sections and FFmpeg.
-        Supports:
-          - Mode 1: Pure Stream Copy (Original Quality, zero re-encoding, maximum speed).
-          - Mode 2: Frame-Accurate Cutting (Forces keyframes at cut boundaries).
-          - Dual Export: Original Quality (stream preservation) vs Universal Compatibility (H.264/AAC MP4).
+        Executes precision section cutting for both Video Clips and Audio-Only Clips
+        using local media fast-path, yt-dlp --download-sections, and FFmpeg A/V sync normalization.
         """
         settings = settings_manager.get_all()
         ytdlp_cmd = resolve_command_prefix(settings["ytdlp_path"])
         ffmpeg_bin = resolve_ffmpeg_path(settings["ffmpeg_path"])
 
         base_download_dir = Path(settings["download_dir"])
-        target_dir = base_download_dir / "Clips"
+        is_audio_only = (media_type or "video").lower().strip() == "audio" or (selected_quality or "").lower().strip() == "audio"
+        target_dir = base_download_dir / ("Audio" if is_audio_only else "Clips")
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        is_universal = (export_mode.lower().strip() == "universal")
-        ext = "webm" if output_format.lower() == "webm" and not is_universal else "mp4"
-        suffix_tag = " [clip-%(id)s] [compat-tmp].%(ext)s" if is_universal else " [clip-%(id)s].%(ext)s"
-        output_template = str(target_dir / f"%(title).150B{suffix_tag}")
+        is_universal = (export_mode.lower().strip() == "universal") and not is_audio_only
+        if is_audio_only:
+            raw_af = (output_format or "mp3").lower().strip()
+            ext = raw_af if raw_af in {"mp3", "m4a", "wav"} else "mp3"
+        else:
+            ext = "webm" if output_format.lower() == "webm" and not is_universal else "mp4"
 
-        # Format download-sections parameter: e.g. "*00:01:30-00:02:45"
         clean_start = start_time.strip().lstrip("*")
         clean_end = end_time.strip().lstrip("*")
+
+        def _to_seconds(t_str: str) -> float:
+            try:
+                parts = t_str.strip().split(":")
+                if len(parts) == 3:
+                    return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                elif len(parts) == 2:
+                    return float(parts[0]) * 60 + float(parts[1])
+                return float(parts[0])
+            except Exception:
+                return 0.0
+
+        start_sec = _to_seconds(clean_start)
+        end_sec = _to_seconds(clean_end)
+        clip_duration = max(1.0, end_sec - start_sec)
+
+        ts_start_tag = re.sub(r"[^0-9A-Za-z_-]", "-", clean_start)
+        ts_end_tag = re.sub(r"[^0-9A-Za-z_-]", "-", clean_end)
+        unique_tag = re.sub(r"[^0-9A-Za-z]", "", str(download_id or ""))[:8] or f"{int(time.time() * 1000) % 1000000:06d}"
+
+        # Find full-length local source on disk (never reuse prior short [clip-] outputs)
+        local_source_file: Optional[Path] = None
+        vid = ""
+        video_id_match = re.search(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([a-zA-Z0-9_-]{11})", url)
+        if video_id_match:
+            vid = video_id_match.group(1)
+            search_folders = ["Original", "Editing", "Audio"] if is_audio_only else ["Original", "Editing"]
+            allowed_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".opus", ".aac", ".wav"} if is_audio_only else {".mp4", ".mkv", ".webm", ".mov"}
+            for search_folder in search_folders:
+                cand_dir = base_download_dir / search_folder
+                if cand_dir.exists():
+                    for cand_file in cand_dir.glob(f"*{vid}*"):
+                        if (
+                            cand_file.is_file()
+                            and "[clip-" not in cand_file.name
+                            and cand_file.suffix.lower() in allowed_exts
+                            and not cand_file.name.endswith((".part", ".ytdl", ".temp"))
+                        ):
+                            try:
+                                cand_meta = probe_media_metadata(cand_file)
+                                if is_audio_only:
+                                    if cand_meta.get("has_audio"):
+                                        local_source_file = cand_file
+                                        break
+                                else:
+                                    cand_h = cand_meta.get("height") or 0
+                                    if selected_quality != "best":
+                                        try:
+                                            req_h = int(selected_quality)
+                                            if cand_h < req_h * 0.85:
+                                                continue
+                                        except ValueError:
+                                            pass
+                                    if cand_h > 0:
+                                        if not is_universal and ext == "webm":
+                                            v_ok = cand_meta.get("vcodec") in ("vp8", "vp9", "av1")
+                                            a_ok = cand_meta.get("acodec") in ("opus", "vorbis", "none")
+                                            if not (v_ok and a_ok):
+                                                continue
+                                        local_source_file = cand_file
+                                        break
+                            except Exception:
+                                continue
+                if local_source_file:
+                    break
+
+        # -------------------------------------------------------------
+        # AUDIO-ONLY CLIP EXPORT BRANCH
+        # -------------------------------------------------------------
+        if is_audio_only:
+            if not ffmpeg_bin:
+                raise RuntimeError("FFmpeg is required for Audio-Only clip extraction.")
+
+            def _audio_codec_args(src_acodec: str, target_fmt: str, allow_copy: bool = True) -> List[str]:
+                if target_fmt == "mp3":
+                    return ["-c:a", "libmp3lame", "-q:a", "0", "-ar", "44100", "-af", "aresample=async=1:first_pts=0"]
+                if target_fmt == "wav":
+                    return ["-c:a", "pcm_s16le", "-ar", "48000", "-af", "aresample=async=1:first_pts=0"]
+                # M4A / AAC
+                if allow_copy and (src_acodec or "").lower() == "aac":
+                    return ["-c:a", "copy", "-movflags", "+faststart"]
+                return ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart"]
+
+            audio_output_path: Optional[Path] = None
+            section_spec = f"*{clean_start}-{clean_end}"
+
+            if local_source_file and local_source_file.exists():
+                if on_stage:
+                    on_stage("preparing", f"Reusing local media source ({local_source_file.name}) for audio extraction...")
+                clean_stem = re.sub(r"\s*\[(?:universal|compat-tmp)\]", "", local_source_file.stem)
+                audio_output_path = target_dir / f"{clean_stem} [{ts_start_tag}_to_{ts_end_tag}] [clip-{vid}-{unique_tag}].{ext}"
+                if download_id not in self._active_temp_files:
+                    self._active_temp_files[download_id] = set()
+                self._active_temp_files[download_id].add(audio_output_path)
+
+                src_meta = probe_media_metadata(local_source_file)
+                if not src_meta.get("has_audio"):
+                    raise RuntimeError("The selected source media does not contain an audio track.")
+
+                if on_stage:
+                    on_stage("cutting", f"Extracting {ext.upper()} audio segment ({clean_start} to {clean_end})...")
+
+                codec_args = _audio_codec_args(src_meta.get("acodec", ""), ext, allow_copy=(cut_mode == "stream_copy"))
+                cmd = [
+                    ffmpeg_bin, "-y", "-fflags", "+genpts",
+                    "-ss", f"{start_sec:.3f}", "-i", str(local_source_file), "-t", f"{clip_duration:.3f}",
+                    "-vn", "-sn", "-dn", *codec_args, "-avoid_negative_ts", "make_zero", str(audio_output_path)
+                ]
+                rc, err_txt = await self._run_async_ffmpeg(download_id, cmd, clip_duration, on_progress)
+                if rc != 0 and "-c:a" in codec_args and "copy" in codec_args:
+                    try:
+                        if audio_output_path.exists():
+                            audio_output_path.unlink()
+                    except Exception:
+                        pass
+                    codec_args = _audio_codec_args("", ext, allow_copy=False)
+                    cmd = [
+                        ffmpeg_bin, "-y", "-fflags", "+genpts",
+                        "-ss", f"{start_sec:.3f}", "-i", str(local_source_file), "-t", f"{clip_duration:.3f}",
+                        "-vn", "-sn", "-dn", *codec_args, "-avoid_negative_ts", "make_zero", str(audio_output_path)
+                    ]
+                    rc, err_txt = await self._run_async_ffmpeg(download_id, cmd, clip_duration, on_progress)
+                if rc != 0 or not audio_output_path.exists() or audio_output_path.stat().st_size == 0:
+                    raise RuntimeError(f"Audio clip extraction failed: {(err_txt or '')[-300:]}")
+            else:
+                # Download strictly audio stream for the requested range via yt-dlp
+                if on_stage:
+                    on_stage("preparing", f"Fetching audio-only range ({clean_start} to {clean_end})...")
+                raw_audio_tpl = str(target_dir / f"tmp_clip_audio_{download_id}_%(title).100B.%(ext)s")
+                args = list(ytdlp_cmd) + [
+                    "--newline", "--no-playlist", "-o", raw_audio_tpl, "--no-mtime",
+                    "--max-filesize", "2G", "--retries", "10", "--fragment-retries", "10",
+                    "--abort-on-unavailable-fragments", "--download-sections", section_spec,
+                    "--print", "after_move:filepath",
+                    "-f", "bestaudio[acodec!*=iamf]/bestaudio/best",
+                    "--ffmpeg-location", ffmpeg_bin,
+                ]
+                optimal_threads = get_optimal_ffmpeg_threads()
+                ca_env = os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+                ca_flag = f'-ca_file "{ca_env.replace(chr(92), "/")}" ' if ca_env and os.path.isfile(ca_env) else ""
+                args.extend(["--downloader-args", f"ffmpeg_i:{ca_flag}-threads {optimal_threads} -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"])
+                self._append_ytdlp_runtime_flags(args)
+                args.append(url)
+
+                proc_env = os.environ.copy()
+                proc_env["PYTHONIOENCODING"] = "utf-8"
+                proc = subprocess.Popen(
+                    args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                    env=proc_env, creationflags=get_subprocess_creationflags()
+                )
+                job = WinJobObject()
+                job.assign_process(proc.pid)
+                self.register_job(download_id, proc, job=job)
+                stderr_lines_a: List[str] = []
+                stdout_lines_a: List[str] = []
+
+                def _ra_out():
+                    try:
+                        for ln in iter(proc.stdout.readline, ""):
+                            stdout_lines_a.append(ln.strip())
+                    except Exception:
+                        pass
+                    finally:
+                        proc.stdout.close()
+
+                def _ra_err():
+                    try:
+                        for ln in iter(proc.stderr.readline, ""):
+                            stderr_lines_a.append(ln)
+                    except Exception:
+                        pass
+                    finally:
+                        proc.stderr.close()
+
+                t_ao = threading.Thread(target=_ra_out, daemon=True)
+                t_ae = threading.Thread(target=_ra_err, daemon=True)
+                t_ao.start()
+                t_ae.start()
+                try:
+                    while proc.poll() is None:
+                        await asyncio.sleep(0.05)
+                    t_ao.join(timeout=1.5)
+                    t_ae.join(timeout=1.5)
+                finally:
+                    aj = self._active_jobs.pop(download_id, None)
+                    if aj:
+                        aj.close()
+                    self._active_processes.pop(download_id, None)
+
+                if proc.returncode != 0:
+                    raise RuntimeError("".join(stderr_lines_a).strip()[-400:] or "Audio section download failed.")
+
+                raw_audio_file: Optional[Path] = None
+                for ln in reversed(stdout_lines_a):
+                    if ln and Path(ln).is_file():
+                        raw_audio_file = Path(ln)
+                        break
+                if not raw_audio_file:
+                    cands = [f for f in target_dir.glob(f"tmp_clip_audio_{download_id}_*") if f.is_file() and not f.name.endswith((".part", ".ytdl"))]
+                    if cands:
+                        raw_audio_file = max(cands, key=lambda f: f.stat().st_mtime)
+                if not raw_audio_file or not raw_audio_file.exists():
+                    raise RuntimeError("Audio download completed but temporary audio file was not found.")
+
+                try:
+                    prefix = f"tmp_clip_audio_{download_id}_"
+                    raw_title = raw_audio_file.stem[len(prefix):] if raw_audio_file.stem.startswith(prefix) else raw_audio_file.stem
+                    raw_title = raw_title or "Audio Clip"
+                    id_part = vid or "clip"
+                    audio_output_path = target_dir / f"{raw_title} [{ts_start_tag}_to_{ts_end_tag}] [clip-{id_part}-{unique_tag}].{ext}"
+                    if download_id not in self._active_temp_files:
+                        self._active_temp_files[download_id] = set()
+                    self._active_temp_files[download_id].add(audio_output_path)
+
+                    if on_stage:
+                        on_stage("transcoding", f"Finalizing {ext.upper()} audio clip (zero video track)...")
+
+                    raw_meta = probe_media_metadata(raw_audio_file)
+                    raw_sync = probe_clip_sync(raw_audio_file, ffmpeg_bin)
+                    has_neg = bool(raw_sync.get("has_negative_preroll"))
+                    allow_direct_copy = (ext == "m4a" and raw_meta.get("acodec") == "aac" and not has_neg)
+                    codec_args = _audio_codec_args(raw_meta.get("acodec", ""), ext, allow_copy=allow_direct_copy)
+                    seek_in = ["-fflags", "+genpts", "-ss", "0.000", "-i", str(raw_audio_file), "-t", f"{clip_duration:.3f}"] if has_neg else ["-fflags", "+genpts", "-i", str(raw_audio_file), "-t", f"{clip_duration:.3f}"]
+
+                    cmd = [ffmpeg_bin, "-y", *seek_in, "-vn", "-sn", "-dn", *codec_args, "-avoid_negative_ts", "make_zero", str(audio_output_path)]
+                    rc, err_txt = await self._run_async_ffmpeg(download_id, cmd, clip_duration, on_progress)
+                    if rc != 0 and "copy" in codec_args:
+                        try:
+                            if audio_output_path.exists():
+                                audio_output_path.unlink()
+                        except Exception:
+                            pass
+                        codec_args = _audio_codec_args("", ext, allow_copy=False)
+                        cmd = [ffmpeg_bin, "-y", *seek_in, "-vn", "-sn", "-dn", *codec_args, "-avoid_negative_ts", "make_zero", str(audio_output_path)]
+                        rc, err_txt = await self._run_async_ffmpeg(download_id, cmd, clip_duration, on_progress)
+                    if rc != 0 or not audio_output_path.exists() or audio_output_path.stat().st_size == 0:
+                        raise RuntimeError(f"Audio clip conversion failed: {(err_txt or '')[-300:]}")
+                finally:
+                    try:
+                        raw_audio_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+            # Validate audio-only output: audio stream present, zero video stream, non-truncated duration
+            final_a_meta = probe_media_metadata(audio_output_path)
+            if final_a_meta.get("width") is not None or final_a_meta.get("vcodec") not in ("none", "unknown", None):
+                raise RuntimeError(f"Audio-only validation failed: unexpected video stream detected ({final_a_meta.get('vcodec')}).")
+            if not final_a_meta.get("has_audio"):
+                raise RuntimeError("Audio-only validation failed: output file contains no audio stream.")
+            actual_a_dur = final_a_meta.get("audio_duration") or final_a_meta.get("duration") or 0.0
+            if clip_duration > 5.0 and actual_a_dur < clip_duration * 0.75:
+                raise RuntimeError(f"Audio-only clip duration mismatch: expected ~{clip_duration:.1f}s, got {actual_a_dur:.1f}s.")
+
+            if on_progress:
+                on_progress(100.0, "done", "00:00", "", "")
+            if on_stage:
+                on_stage("verified", f"Audio-Only clip verified: {ext.upper()} ({final_a_meta.get('acodec')}), {actual_a_dur:.1f}s, no video stream")
+            return (str(audio_output_path), audio_output_path.stat().st_size)
+
+        # Regex aliases for local video cut progress
+        ffmpeg_time_re = re.compile(r"time=(\d{2}:\d{2}:\d{2}(?:\.\d+)?)")
+        ffmpeg_speed_re = re.compile(r"speed=\s*([\d\.]+)x")
+        ffmpeg_size_re = re.compile(r"size=\s*(\d+[kMGTP]?i?B)")
+
+        # -------------------------------------------------------------
+        # STEP 1: Fast Local Media Detection (Video Clips)
+        # -------------------------------------------------------------
+        local_cut_ok = False
+        output_path: Optional[Path] = None
+
+        if local_source_file and local_source_file.exists() and ffmpeg_bin:
+            logger.info(f"Local source file detected for clip ({local_source_file.name}). Performing fast local FFmpeg cut.")
+            if on_stage:
+                on_stage("preparing", f"Using existing downloaded video on disk ({local_source_file.name})...")
+
+            clean_stem = local_source_file.stem
+            clean_stem = re.sub(r"\s*\[(?:universal|compat-tmp)\]", "", clean_stem)
+            clip_filename = f"{clean_stem} [{ts_start_tag}_to_{ts_end_tag}] [clip-{vid}-{unique_tag}].{ext}"
+            clip_output_path = target_dir / clip_filename
+
+            if on_stage:
+                on_stage("cutting", f"Extracting {clean_start} to {clean_end} directly from local media...")
+
+            output_path = clip_output_path
+
+            # For Universal Compatibility, transcode directly in a single synchronized pass from local source
+            if is_universal:
+                final_universal_path = target_dir / f"{clean_stem} [{ts_start_tag}_to_{ts_end_tag}] [clip-{vid}-{unique_tag}] [universal].mp4"
+                if download_id not in self._active_temp_files:
+                    self._active_temp_files[download_id] = set()
+                self._active_temp_files[download_id].add(final_universal_path)
+
+                source_meta = probe_media_metadata(local_source_file)
+                if source_meta.get("is_hdr") and on_stage:
+                    hdr_t = source_meta.get("hdr_type", "HDR")
+                    ct = source_meta.get("color_transfer") or "PQ/HLG"
+                    on_stage("transcoding", f"HDR source detected ({hdr_t}, {ct}). Tone mapping to compatible 8-bit SDR BT.709 H.264...")
+                elif on_stage:
+                    on_stage("transcoding", "Transcoding frame-accurate clip to Universal MP4 (H.264/AAC, CFR, yuv420p, +faststart)...")
+
+                pre_seek = max(0.0, start_sec - 5.0)
+                fine_seek = max(0.0, start_sec - pre_seek)
+                ret_code, st_err = await self._normalize_video_clip_av_sync(
+                    download_id=download_id,
+                    src_path=local_source_file,
+                    dst_path=final_universal_path,
+                    clip_duration=clip_duration,
+                    source_meta=source_meta,
+                    ffmpeg_bin=ffmpeg_bin,
+                    scale_to_1080p=True,
+                    cq_nvenc="21",
+                    crf_x264="19",
+                    on_stage=on_stage,
+                    on_progress=on_progress,
+                    input_pre_seek=pre_seek,
+                    input_fine_seek=fine_seek,
+                )
+
+                if ret_code == 0 and final_universal_path.exists() and final_universal_path.stat().st_size > 0:
+                    output_path = final_universal_path
+                    local_cut_ok = True
+                else:
+                    logger.warning(f"Local universal transcode failed ({(st_err or '')[-250:]}). Falling back to remote stream cut.")
+            else:
+                local_cut_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-fflags", "+genpts",
+                    "-ss", clean_start,
+                    "-i", str(local_source_file),
+                    "-t", str(clip_duration),
+                    "-c", "copy",
+                    "-avoid_negative_ts", "make_zero",
+                    "-movflags", "+faststart",
+                    str(clip_output_path)
+                ]
+                rc_loc, err_loc = await self._run_async_ffmpeg(download_id, local_cut_cmd, clip_duration, on_progress)
+
+                if rc_loc != 0 or not clip_output_path.exists() or clip_output_path.stat().st_size == 0:
+                    err_msg = (err_loc or "").strip() or "Local FFmpeg cut failed."
+                    logger.warning(f"Local cut failed ({err_msg}). Falling back to remote stream cut.")
+                    try:
+                        if clip_output_path.exists():
+                            clip_output_path.unlink()
+                    except Exception:
+                        pass
+                else:
+                    # Check A/V sync compatibility for MP4 Original Quality clips
+                    sync_info = probe_clip_sync(clip_output_path, ffmpeg_bin)
+                    if ext == "mp4" and sync_info.get("needs_sync_fix"):
+                        logger.info(f"Local original clip sync check triggered compatibility pass: {sync_info.get('reason')}")
+                        if on_stage:
+                            on_stage("transcoding", "Aligning A/V timestamps at native resolution for Windows Media Player compatibility...")
+                        src_meta = probe_media_metadata(local_source_file)
+                        synced_path = clip_output_path.with_name(f"{clip_output_path.stem}_synced.mp4")
+                        pre_seek = max(0.0, start_sec - 5.0)
+                        fine_seek = max(0.0, start_sec - pre_seek)
+                        rc_fix, err_fix = await self._normalize_video_clip_av_sync(
+                            download_id=download_id,
+                            src_path=local_source_file,
+                            dst_path=synced_path,
+                            clip_duration=clip_duration,
+                            source_meta=src_meta,
+                            ffmpeg_bin=ffmpeg_bin,
+                            scale_to_1080p=False,
+                            cq_nvenc="18",
+                            crf_x264="18",
+                            on_stage=on_stage,
+                            on_progress=on_progress,
+                            input_pre_seek=pre_seek,
+                            input_fine_seek=fine_seek,
+                        )
+                        if rc_fix == 0 and synced_path.exists() and synced_path.stat().st_size > 0:
+                            clip_output_path.unlink(missing_ok=True)
+                            synced_path.replace(clip_output_path)
+                        else:
+                            synced_path.unlink(missing_ok=True)
+                            logger.warning(f"Local A/V sync normalization failed ({(err_fix or '')[-200:]}), keeping raw stream copy.")
+                    local_cut_ok = True
+                    output_path = clip_output_path
+
+            if local_cut_ok:
+                if on_stage:
+                    on_stage("saving", "Verifying clip integrity and finalizing output...")
+                if on_progress:
+                    on_progress(100.0, "done", "00:00", "", "")
+
+                final_meta = probe_media_metadata(output_path)
+                if final_meta.get("has_audio"):
+                    v_dur = final_meta.get("video_duration") or final_meta.get("duration") or 0.0
+                    a_dur = final_meta.get("audio_duration") or 0.0
+                    if v_dur > 10.0 and a_dur > 0.0 and (v_dur - a_dur) > 10.0 and (a_dur / v_dur) < 0.85:
+                        err = f"Incomplete audio stream detected in clip (video: {v_dur:.1f}s, audio: {a_dur:.1f}s)."
+                        logger.error(err)
+                        raise RuntimeError(err)
+
+                if on_stage:
+                    mode_desc = "Universal Compatibility" if is_universal else "Original Quality"
+                    on_stage("verified", f"{mode_desc} clip verified: {final_meta['resolution']} @ {final_meta['fps']}fps | Codec: {final_meta['vcodec']}/{final_meta['acodec']} | Container: {final_meta['container']}")
+
+                file_size = output_path.stat().st_size
+                return (str(output_path), file_size)
+
+        # -------------------------------------------------------------
+        # STEP 2: Remote Stream Section Cut via yt-dlp
+        # -------------------------------------------------------------
+        compat_part = " [compat-tmp]" if is_universal else ""
+        suffix_tag = f" [{ts_start_tag}_to_{ts_end_tag}] [clip-%(id)s-{unique_tag}]{compat_part}.%(ext)s"
+        output_template = str(target_dir / f"%(title).130B{suffix_tag}")
         section_spec = f"*{clean_start}-{clean_end}"
 
         args = list(ytdlp_cmd)
@@ -683,7 +1669,11 @@ class EngineService:
             "-o", output_template,
             "--no-mtime",
             "--max-filesize", "4G",
+            "--retries", "10",
+            "--fragment-retries", "10",
+            "--abort-on-unavailable-fragments",
             "--download-sections", section_spec,
+            "--print", "after_move:filepath",
             "--progress-template", "download-progress:%(progress._percent_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
         ])
 
@@ -693,21 +1683,20 @@ class EngineService:
         if on_stage:
             on_stage("preparing", f"Configuring precision section cutter for {clean_start} to {clean_end}...")
 
-        # Select stream resolution
+        # Select stream resolution (prefer standard AAC/Opus audio over experimental IAMF)
         if selected_quality == "best":
-            format_selector = "bestvideo+bestaudio/best"
+            format_selector = "bestvideo+bestaudio[acodec!*=iamf]/bestvideo+bestaudio/best"
         else:
             try:
                 h = int(selected_quality)
-                format_selector = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                format_selector = f"bestvideo[height<={h}]+bestaudio[acodec!*=iamf]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
             except ValueError:
-                format_selector = "bestvideo+bestaudio/best"
+                format_selector = "bestvideo+bestaudio[acodec!*=iamf]/bestvideo+bestaudio/best"
 
         args.extend(["-f", format_selector])
 
         # Processing Mode Selection
         if cut_mode == "stream_copy":
-            # Mode 1: Original Quality / Stream Copy (Keyframe-aligned, 0 re-encoding, maximum speed)
             if on_stage:
                 on_stage("cutting", "Extracting stream segment using pure stream-copy (zero re-encoding)...")
             if ext == "webm":
@@ -715,27 +1704,46 @@ class EngineService:
             else:
                 args.extend(["--merge-output-format", "mp4"])
         else:
-            # Mode 2: Frame-Accurate Cutting (Forces keyframes at cut boundaries with FFmpeg)
             if on_stage:
                 on_stage("cutting", "Extracting frame-accurate section with keyframe boundary correction...")
-            args.append("--force-keyframes-at-cuts")
+            # For remote section downloads, avoid forcing software re-encoding across remote DASH streams
+            # when Universal mode is selected (since Universal mode already transcodes frame-accurately locally)
+            # or in high-resolution original mode to prevent remote audio connection timeouts and CPU starvation.
+            if not is_universal and cut_mode == "frame_accurate" and selected_quality not in ["best", "2160", "1440"]:
+                args.append("--force-keyframes-at-cuts")
             if ext == "webm":
                 args.extend(["--merge-output-format", "webm"])
             else:
                 args.extend(["--merge-output-format", "mp4"])
 
+        # Limit threads for downloader ffmpeg and enable automatic network reconnection to prevent stalls
+        optimal_threads = get_optimal_ffmpeg_threads()
+        ca_env = os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+        ca_flag = f'-ca_file "{ca_env.replace(chr(92), "/")}" ' if ca_env and os.path.isfile(ca_env) else ""
+        args.extend(["--downloader-args", f"ffmpeg_i:{ca_flag}-threads {optimal_threads} -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"])
+
+        # Check Node.js runtime and SSL proxy CA handling
+        self._append_ytdlp_runtime_flags(args)
+
         args.append(url)
 
-        # Execute subprocess
+        # Execute subprocess with UTF-8 encoding so Unicode video titles never break stdout/stderr reading
+        proc_env = os.environ.copy()
+        proc_env["PYTHONIOENCODING"] = "utf-8"
         proc = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            env=proc_env,
+            creationflags=get_subprocess_creationflags()
         )
-        self._active_processes[download_id] = proc
+        job = WinJobObject()
+        job.assign_process(proc.pid)
+        self.register_job(download_id, proc, job=job)
 
         line_queue: queue.Queue = queue.Queue()
         stderr_lines: List[str] = []
@@ -753,6 +1761,8 @@ class EngineService:
             try:
                 for line in iter(proc.stderr.readline, ''):
                     stderr_lines.append(line)
+                    # Also queue stderr lines so FFmpeg progress emitted on stderr is parsed
+                    line_queue.put(line)
             except Exception:
                 pass
             finally:
@@ -764,6 +1774,7 @@ class EngineService:
         t_err.start()
 
         final_dest: Optional[str] = None
+        printed_dest: Optional[str] = None
         has_started_merging = False
 
         dest_re = re.compile(r"\[(?:download|Merger|ExtractAudio|VideoConvertor)\]\s+Destination:\s+(.+)")
@@ -784,6 +1795,15 @@ class EngineService:
                         line = raw_line.strip()
                         if not line:
                             continue
+
+                        # Check --print after_move:filepath exact filesystem output
+                        if not line.startswith("[") and not line.startswith("download-progress:") and unique_tag in line:
+                            try:
+                                cand_p = Path(line)
+                                if cand_p.is_file():
+                                    printed_dest = str(cand_p)
+                            except Exception:
+                                pass
 
                         m_dest = dest_re.search(line)
                         if m_dest:
@@ -820,11 +1840,41 @@ class EngineService:
                             speed = m_prog.group(3).strip()
                             eta = m_prog.group(4).strip()
                             on_progress(pct, speed, eta, "", total_size)
+                            continue
+
+                        # FFmpeg progress parsing during writing_clip or merging
+                        m_t = ffmpeg_time_re.search(line)
+                        if m_t and on_progress:
+                            cur_sec = _to_seconds(m_t.group(1))
+                            pct = round(min(99.0, (cur_sec / clip_duration) * 100), 1)
+                            m_s = ffmpeg_speed_re.search(line)
+                            m_sz = ffmpeg_size_re.search(line)
+                            sp = f"{m_s.group(1)}x" if m_s else "1.0x"
+                            sz = m_sz.group(1) if m_sz else ""
+                            on_progress(pct, sp, "00:00", sz, sz)
 
                 except queue.Empty:
                     await asyncio.sleep(0.04)
 
+            t_out.join(timeout=1.5)
+            t_err.join(timeout=1.5)
+            while not line_queue.empty():
+                raw_line = line_queue.get_nowait()
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if not line.startswith("[") and not line.startswith("download-progress:") and unique_tag in line:
+                    try:
+                        cand_p = Path(line)
+                        if cand_p.is_file():
+                            printed_dest = str(cand_p)
+                    except Exception:
+                        pass
+
         finally:
+            active_job = self._active_jobs.pop(download_id, None)
+            if active_job:
+                active_job.close()
             self._active_processes.pop(download_id, None)
 
         if proc.returncode != 0:
@@ -835,15 +1885,139 @@ class EngineService:
             on_stage("saving", "Verifying clip integrity and finalizing output...")
 
         output_path: Optional[Path] = None
-        if final_dest and Path(final_dest).exists():
+        if printed_dest and Path(printed_dest).is_file():
+            output_path = Path(printed_dest)
+        elif final_dest and Path(final_dest).is_file():
             output_path = Path(final_dest)
         else:
-            files = [f for f in target_dir.glob("*") if not f.name.endswith(".part") and not f.name.endswith(".ytdl")]
+            # Restrict fallback strictly to files tagged with this exact job's unique_tag
+            files = [
+                f for f in target_dir.glob(f"*{unique_tag}*")
+                if f.is_file() and not f.name.endswith((".part", ".ytdl", ".temp"))
+            ]
             if files:
                 output_path = max(files, key=lambda f: f.stat().st_mtime)
 
         if not output_path or not output_path.exists():
             raise RuntimeError("Clip cutter finished but output file could not be verified on disk.")
+
+        # Audio stream integrity check and automated healing for remote section download
+        initial_meta = probe_media_metadata(output_path)
+        v_dur = initial_meta.get("video_duration") or initial_meta.get("duration") or 0.0
+        a_dur = initial_meta.get("audio_duration") or 0.0
+        if initial_meta.get("has_audio") and v_dur > 10.0 and (a_dur == 0.0 or ((v_dur - a_dur) > 5.0 and (a_dur / v_dur) < 0.85)):
+            logger.warning(
+                f"Audio stream truncation detected in clip ({a_dur:.1f}s audio vs {v_dur:.1f}s video). "
+                f"Initiating automatic audio healing..."
+            )
+            if on_stage:
+                on_stage("recovering_audio", "Healing truncated audio stream with synchronized direct audio fetch...")
+
+            try:
+                temp_audio_template = str(target_dir / f"heal_audio_{download_id}.%(ext)s")
+                audio_fetch_cmd = list(ytdlp_cmd) + [
+                    "--newline",
+                    "--no-playlist",
+                    "--no-mtime",
+                    "--retries", "10",
+                    "--fragment-retries", "10",
+                    "--download-sections", section_spec,
+                    "-f", "bestaudio[acodec!*=iamf]/bestaudio/best",
+                    "-o", temp_audio_template,
+                    url
+                ]
+                if ca_flag:
+                    audio_fetch_cmd.extend(["--downloader-args", f"ffmpeg_i:{ca_flag}-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"])
+                if ffmpeg_bin:
+                    audio_fetch_cmd.extend(["--ffmpeg-location", ffmpeg_bin])
+                self._append_ytdlp_runtime_flags(audio_fetch_cmd)
+
+                async def _run_async_heal_cmd(cmd_list: List[str]) -> Tuple[int, str]:
+                    p = subprocess.Popen(
+                        cmd_list,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                        creationflags=get_subprocess_creationflags()
+                    )
+                    t_job = WinJobObject()
+                    t_job.assign_process(p.pid)
+                    self.register_job(download_id, p, job=t_job)
+
+                    err_lines = []
+                    def drain_err():
+                        try:
+                            for l in iter(p.stderr.readline, ''):
+                                err_lines.append(l)
+                        except Exception:
+                            pass
+                        finally:
+                            p.stderr.close()
+
+                    def drain_out():
+                        try:
+                            for _ in iter(p.stdout.readline, ''):
+                                pass
+                        except Exception:
+                            pass
+                        finally:
+                            p.stdout.close()
+
+                    t1 = threading.Thread(target=drain_err, daemon=True)
+                    t2 = threading.Thread(target=drain_out, daemon=True)
+                    t1.start()
+                    t2.start()
+
+                    try:
+                        while p.poll() is None:
+                            await asyncio.sleep(0.04)
+                        t1.join(timeout=1.0)
+                        t2.join(timeout=1.0)
+                        return p.returncode, "".join(err_lines)
+                    finally:
+                        aj = self._active_jobs.pop(download_id, None)
+                        if aj:
+                            aj.close()
+                        self._active_processes.pop(download_id, None)
+
+                ret_audio, err_audio = await _run_async_heal_cmd(audio_fetch_cmd)
+
+                downloaded_audio_files = list(target_dir.glob(f"heal_audio_{download_id}.*"))
+                if downloaded_audio_files:
+                    clean_audio_file = downloaded_audio_files[0]
+                    healed_output = output_path.with_name(f"{output_path.stem}_healed{output_path.suffix}")
+
+                    remux_cmd = [
+                        ffmpeg_bin or "ffmpeg",
+                        "-y",
+                        "-fflags", "+genpts",
+                        "-i", str(output_path),
+                        "-i", str(clean_audio_file),
+                        "-map", "0:v:0",
+                        "-map", "1:a:0",
+                        "-c:v", "copy",
+                        "-c:a", "copy",
+                        "-avoid_negative_ts", "make_zero",
+                        "-shortest",
+                        "-movflags", "+faststart",
+                        str(healed_output)
+                    ]
+                    ret_remux, err_remux = await _run_async_heal_cmd(remux_cmd)
+
+                    try:
+                        clean_audio_file.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+                    if ret_remux == 0 and healed_output.exists() and healed_output.stat().st_size > 0:
+                        output_path.unlink(missing_ok=True)
+                        healed_output.replace(output_path)
+                        logger.info("Automatic audio healing successfully repaired the media clip.")
+            except Exception as heal_err:
+                logger.warning(f"Audio healing attempt encountered an issue: {heal_err}")
 
         if is_universal:
             intermediate_file = output_path
@@ -852,88 +2026,39 @@ class EngineService:
             if final_universal_path == intermediate_file:
                 final_universal_path = target_dir / f"{clean_stem}_universal.mp4"
 
+            # Register temporary files with EngineService for safe cancellation cleanup
+            if download_id not in self._active_temp_files:
+                self._active_temp_files[download_id] = set()
+            self._active_temp_files[download_id].add(intermediate_file)
+            self._active_temp_files[download_id].add(final_universal_path)
+
             try:
                 if on_stage:
                     on_stage("inspecting", "Inspecting downloaded streams and color space with FFprobe...")
                 source_meta = probe_media_metadata(intermediate_file)
 
-                # Determine Tone Mapping vs SDR
-                if source_meta.get("is_hdr"):
+                if source_meta.get("is_hdr") and on_stage:
                     hdr_t = source_meta.get("hdr_type", "HDR")
                     ct = source_meta.get("color_transfer") or "PQ/HLG"
-                    if on_stage:
-                        on_stage("transcoding", f"HDR source detected ({hdr_t}, {ct}). Tone mapping to compatible 8-bit SDR BT.709 H.264 (CRF 19)...")
-                    vf_filter = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=reinhard:param=0.8:desat=0.5,zscale=t=bt709:m=bt709:r=limited,format=yuv420p"
-                else:
-                    if on_stage:
-                        on_stage("transcoding", "Transcoding clip to Universal MP4 (H.264/AAC, yuv420p, +faststart)...")
-                    vf_filter = "format=yuv420p"
+                    on_stage("transcoding", f"HDR source detected ({hdr_t}, {ct}). Tone mapping to compatible 8-bit SDR BT.709 H.264...")
+                elif on_stage:
+                    on_stage("transcoding", "Transcoding clip to Universal MP4 (H.264/AAC, CFR, yuv420p, +faststart)...")
 
-                # Audio Stream handling
-                if source_meta.get("has_audio"):
-                    if source_meta.get("acodec") == "aac":
-                        audio_cmd = ["-c:a", "copy"]
-                    else:
-                        audio_cmd = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
-                else:
-                    audio_cmd = ["-an"]
-
-                transcode_cmd = [
-                    ffmpeg_bin or "ffmpeg",
-                    "-y",
-                    "-i", str(intermediate_file),
-                    "-vf", vf_filter,
-                    "-c:v", "libx264",
-                    "-crf", "19",
-                    "-preset", "medium",
-                    *audio_cmd,
-                    "-movflags", "+faststart",
-                    str(final_universal_path)
-                ]
-
-                proc_transcode = subprocess.Popen(
-                    transcode_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+                ret_code, st_err = await self._normalize_video_clip_av_sync(
+                    download_id=download_id,
+                    src_path=intermediate_file,
+                    dst_path=final_universal_path,
+                    clip_duration=clip_duration,
+                    source_meta=source_meta,
+                    ffmpeg_bin=ffmpeg_bin,
+                    scale_to_1080p=True,
+                    cq_nvenc="21",
+                    crf_x264="19",
+                    on_stage=on_stage,
+                    on_progress=on_progress,
                 )
-                self._active_processes[download_id] = proc_transcode
-                st_out, st_err = proc_transcode.communicate()
 
-                # Fallback if zscale filter fails
-                if proc_transcode.returncode != 0 and "zscale" in vf_filter:
-                    logger.warning("Zscale filter unavailable or errored; applying standard tone mapping fallback...")
-                    if on_stage:
-                        on_stage("transcoding", "Applying standard tone mapping fallback...")
-                    fallback_cmd = [
-                        ffmpeg_bin or "ffmpeg",
-                        "-y",
-                        "-i", str(intermediate_file),
-                        "-vf", "tonemap=clip,format=yuv420p",
-                        "-c:v", "libx264",
-                        "-crf", "19",
-                        "-preset", "medium",
-                        *audio_cmd,
-                        "-movflags", "+faststart",
-                        str(final_universal_path)
-                    ]
-                    proc_fallback = subprocess.Popen(
-                        fallback_cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-                    )
-                    self._active_processes[download_id] = proc_fallback
-                    st_out, st_err = proc_fallback.communicate()
-                    proc_transcode = proc_fallback
-
-                if proc_transcode.returncode != 0:
+                if ret_code != 0:
                     err_msg = (st_err or "").strip()[-400:] or "FFmpeg transcode failed."
                     raise RuntimeError(f"Universal Compatibility transcode error: {err_msg}")
 
@@ -941,6 +2066,7 @@ class EngineService:
 
             finally:
                 self._active_processes.pop(download_id, None)
+                self._active_jobs.pop(download_id, None)
                 try:
                     if intermediate_file.exists():
                         intermediate_file.unlink()
@@ -949,12 +2075,85 @@ class EngineService:
 
             file_size = output_path.stat().st_size
             final_meta = probe_media_metadata(output_path)
+            if final_meta.get("has_audio"):
+                v_dur = final_meta.get("video_duration") or final_meta.get("duration") or 0.0
+                a_dur = final_meta.get("audio_duration") or 0.0
+                if v_dur > 10.0 and a_dur > 0.0:
+                    if (v_dur - a_dur) > 10.0 and (a_dur / v_dur) < 0.85:
+                        err = f"Incomplete audio stream detected in clip (video: {v_dur:.1f}s, audio: {a_dur:.1f}s)."
+                        logger.error(err)
+                        raise RuntimeError(err)
+
             if on_stage:
                 on_stage("verified", f"Universal Compatibility verified: {final_meta['resolution']} @ {final_meta['fps']}fps | H.264/{final_meta['acodec']} | pix_fmt: {final_meta['pix_fmt']} | MP4 (+faststart)")
 
         else:
+            # Verify A/V packet alignment & Windows Media Player compatibility for MP4 Original Quality clips
+            if ext == "mp4" and ffmpeg_bin:
+                sync_info = probe_clip_sync(output_path, ffmpeg_bin)
+                if sync_info.get("needs_sync_fix"):
+                    logger.info(f"Original Quality clip A/V sync compatibility fix triggered: {sync_info.get('reason')}")
+                    # First try fast lossless remux if codecs are already H.264/HEVC+AAC and pre-roll is clean
+                    codecs_wmp_ok = sync_info.get("vcodec") in ("h264", "hevc") and sync_info.get("acodec") in ("aac", "mp3", "alac")
+                    remux_done = False
+                    if codecs_wmp_ok and not sync_info.get("has_negative_preroll") and sync_info.get("av_offset_sec", 0.0) <= 0.12:
+                        remuxed_tmp = output_path.with_name(f"{output_path.stem}_remux_sync.mp4")
+                        remux_sync_cmd = [
+                            ffmpeg_bin, "-y", "-fflags", "+genpts", "-i", str(output_path),
+                            "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(remuxed_tmp)
+                        ]
+                        rc_rm, _ = await self._run_async_ffmpeg(download_id, remux_sync_cmd)
+                        if rc_rm == 0 and remuxed_tmp.exists() and remuxed_tmp.stat().st_size > 0:
+                            post_rm_sync = probe_clip_sync(remuxed_tmp, ffmpeg_bin)
+                            if not post_rm_sync.get("needs_sync_fix"):
+                                output_path.unlink(missing_ok=True)
+                                remuxed_tmp.replace(output_path)
+                                remux_done = True
+                            else:
+                                remuxed_tmp.unlink(missing_ok=True)
+                        else:
+                            remuxed_tmp.unlink(missing_ok=True)
+
+                    if not remux_done:
+                        if on_stage:
+                            on_stage("transcoding", f"Normalizing A/V timestamps at native resolution ({sync_info.get('reason')}) for Windows Media Player + VLC...")
+                        orig_src_meta = probe_media_metadata(output_path)
+                        synced_path = output_path.with_name(f"{output_path.stem}_avsync.mp4")
+                        if download_id not in self._active_temp_files:
+                            self._active_temp_files[download_id] = set()
+                        self._active_temp_files[download_id].add(synced_path)
+
+                        rc_sync, err_sync = await self._normalize_video_clip_av_sync(
+                            download_id=download_id,
+                            src_path=output_path,
+                            dst_path=synced_path,
+                            clip_duration=clip_duration,
+                            source_meta=orig_src_meta,
+                            ffmpeg_bin=ffmpeg_bin,
+                            scale_to_1080p=False,
+                            cq_nvenc="18",
+                            crf_x264="18",
+                            on_stage=on_stage,
+                            on_progress=on_progress,
+                        )
+                        if rc_sync == 0 and synced_path.exists() and synced_path.stat().st_size > 0:
+                            output_path.unlink(missing_ok=True)
+                            synced_path.replace(output_path)
+                        else:
+                            synced_path.unlink(missing_ok=True)
+                            logger.warning(f"Original A/V sync compatibility normalization failed ({(err_sync or '')[-250:]}), keeping raw stream copy.")
+
             file_size = output_path.stat().st_size
             orig_meta = probe_media_metadata(output_path)
+            if orig_meta.get("has_audio"):
+                v_dur = orig_meta.get("video_duration") or orig_meta.get("duration") or 0.0
+                a_dur = orig_meta.get("audio_duration") or 0.0
+                if v_dur > 10.0 and a_dur > 0.0:
+                    if (v_dur - a_dur) > 10.0 and (a_dur / v_dur) < 0.85:
+                        err = f"Incomplete audio stream detected in clip (video: {v_dur:.1f}s, audio: {a_dur:.1f}s)."
+                        logger.error(err)
+                        raise RuntimeError(err)
+
             if on_stage:
                 on_stage("verified", f"Original Quality clip verified: {orig_meta['resolution']} @ {orig_meta['fps']}fps | Codec: {orig_meta['vcodec']}/{orig_meta['acodec']} | Container: {orig_meta['container']} | HDR: {orig_meta['hdr_type']}")
 

@@ -41,13 +41,20 @@ def analyze_url(
 
     try:
         metadata = engine_service.analyze_url(url)
-        # Check media duration limit if duration is known
+        # Check media duration limit if duration is known and media is not an active live stream
         duration = metadata.get("duration") if isinstance(metadata, dict) else getattr(metadata, "duration", None)
-        if duration and duration > SAVO_MAX_DURATION_SECONDS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Media duration ({duration}s) exceeds maximum allowed duration limit ({SAVO_MAX_DURATION_SECONDS}s)."
-            )
+        is_live = metadata.get("is_live", False) if isinstance(metadata, dict) else getattr(metadata, "is_live", False)
+        if duration and not is_live:
+            try:
+                dur_val = float(duration)
+                if dur_val > SAVO_MAX_DURATION_SECONDS:
+                    hours_max = round(SAVO_MAX_DURATION_SECONDS / 3600, 1)
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Media duration ({int(dur_val)}s) exceeds maximum allowed duration limit ({SAVO_MAX_DURATION_SECONDS}s / {hours_max}h)."
+                    )
+            except (TypeError, ValueError):
+                pass
         return metadata
     except HTTPException:
         raise

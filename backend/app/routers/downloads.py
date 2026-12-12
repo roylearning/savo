@@ -79,11 +79,18 @@ async def create_download(
             detail=f"Your account storage limit ({limit_gb} GB) has been reached. Please delete old completed files in History to free up space."
         )
 
-    # Check max duration
-    if req.duration and req.duration > SAVO_MAX_DURATION_SECONDS:
+    # Check max duration safely (accept ints or numeric strings)
+    parsed_duration = None
+    if req.duration is not None:
+        try:
+            parsed_duration = int(float(req.duration))
+        except (TypeError, ValueError):
+            parsed_duration = None
+    if parsed_duration and parsed_duration > SAVO_MAX_DURATION_SECONDS:
+        hours_max = round(SAVO_MAX_DURATION_SECONDS / 3600, 1)
         raise HTTPException(
             status_code=400,
-            detail=f"Media duration exceeds maximum permitted limit ({SAVO_MAX_DURATION_SECONDS}s)."
+            detail=f"Media duration ({parsed_duration}s) exceeds maximum permitted limit ({SAVO_MAX_DURATION_SECONDS}s / {hours_max}h)."
         )
 
     valid_modes = {"original", "editing", "audio"}
@@ -103,6 +110,7 @@ async def create_download(
     )
     # Broadcast new download queued event
     await queue_manager.broadcast("download_queued", item)
+    queue_manager.notify()
     return item
 
 
@@ -149,7 +157,7 @@ async def retry_download(download_id: str, user: Dict[str, Any] = Depends(requir
     return {"success": success, "id": download_id, "status": "queued"}
 
 
-@router.get("/{download_id}/file")
+@router.api_route("/{download_id}/file", methods=["GET", "HEAD"])
 def download_media_file(
     download_id: str,
     user: Optional[Dict[str, Any]] = Depends(get_current_user),
@@ -165,6 +173,7 @@ def download_media_file(
       1. Authenticated user owns the download, OR
       2. Valid job access token is supplied, OR
       3. Valid master SAVO API secret is provided.
+    Supports both GET (file transfer) and HEAD (availability pre-flight).
     """
     raw_item = DownloadRepository.get_raw_by_id(download_id)
     if not raw_item:
@@ -197,9 +206,14 @@ def download_media_file(
     if allowed_root not in file_path.parents and file_path != allowed_root:
         raise HTTPException(status_code=403, detail="Access denied: file resides outside allowed storage directory.")
 
+    import mimetypes
+    guessed_type, _ = mimetypes.guess_type(file_path.name)
+    media_type = guessed_type or "application/octet-stream"
+
     filename = sanitize_filename(file_path.name)
     return FileResponse(
         path=file_path,
         filename=filename,
-        media_type="application/octet-stream"
+        media_type=media_type,
+        headers={"Accept-Ranges": "bytes"}
     )

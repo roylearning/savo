@@ -12,9 +12,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from .database import init_db, SessionRepository
+from .database import init_db, SessionRepository, GoogleDriveRepository
+from .google_drive import google_drive_service
 from .queue_manager import queue_manager
-from .routers import analyze, downloads, history, settings, system, auth, admin, clips
+from .routers import analyze, downloads, history, settings, system, auth, admin, clips, google_drive
 from .security import SAVO_MAX_BODY_BYTES, is_auth_enabled, verify_api_key
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
@@ -24,6 +25,8 @@ FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "di
 async def lifespan(app: FastAPI):
     # Startup: Initialize SQLite DB and queue background processor
     init_db()
+    GoogleDriveRepository.recover_interrupted_uploads()
+    google_drive_service.set_broadcaster(queue_manager.broadcast)
     await queue_manager.start()
     yield
     # Shutdown: Stop queue processor and running tasks
@@ -84,8 +87,9 @@ async def limit_request_size(request: Request, call_next):
 
 # Lightweight health probe endpoint
 @app.get("/health")
+@app.get("/api/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "app": "SAVO"}
 
 # Mount API routers
 app.include_router(auth.router)
@@ -96,6 +100,7 @@ app.include_router(settings.router)
 app.include_router(system.router)
 app.include_router(admin.router)
 app.include_router(clips.router)
+app.include_router(google_drive.router)
 
 
 @app.websocket("/api/ws")

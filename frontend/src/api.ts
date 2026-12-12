@@ -11,7 +11,11 @@ import {
   StorageUsage,
   UserSettings,
   ClipCreateRequest,
-  ClipEstimateResponse
+  ClipEstimateResponse,
+  GoogleDriveStatus,
+  GoogleDriveFolderListResponse,
+  GoogleDriveDuplicateCheck,
+  GoogleDriveUploadItem
 } from './types';
 
 export function getApiBaseUrl(): string {
@@ -232,8 +236,9 @@ export const api = {
     return handleResponse(res);
   },
 
-  async getHistory(limit = 50, offset = 0): Promise<DownloadItem[]> {
-    const res = await authFetch(`${getApiBaseUrl()}/history?limit=${limit}&offset=${offset}`);
+  async getHistory(limit = 50, offset = 0, category?: string): Promise<DownloadItem[]> {
+    const catQuery = category ? `&category=${encodeURIComponent(category)}` : '';
+    const res = await authFetch(`${getApiBaseUrl()}/history?limit=${limit}&offset=${offset}${catQuery}`);
     return handleResponse<DownloadItem[]>(res);
   },
 
@@ -371,7 +376,7 @@ export const api = {
     return handleResponse<SystemStatus>(res);
   },
 
-  // YouTube Clip Cutter Endpoints
+  // Clip Cutter Endpoints
   async validateClip(data: ClipCreateRequest): Promise<ClipEstimateResponse> {
     const res = await authFetch(`${getApiBaseUrl()}/clips/validate`, {
       method: 'POST',
@@ -388,5 +393,99 @@ export const api = {
       body: JSON.stringify(data)
     });
     return handleResponse<DownloadItem>(res);
+  },
+
+  // Google Drive Integration Endpoints
+  async getGoogleDriveStatus(): Promise<GoogleDriveStatus> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/status`);
+    return handleResponse<GoogleDriveStatus>(res);
+  },
+
+  async configureGoogleDriveClient(data: {
+    client_id?: string;
+    client_secret?: string;
+    client_secret_json?: string;
+  }): Promise<{ configured: boolean; client_id_masked: string; source: string }> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/client-config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    return handleResponse(res);
+  },
+
+  async startGoogleDriveOAuth(): Promise<{ auth_url: string; state: string; redirect_uri: string }> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/oauth/start`);
+    return handleResponse(res);
+  },
+
+  async disconnectGoogleDrive(): Promise<{ success: boolean; disconnected: boolean }> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/disconnect`, {
+      method: 'POST'
+    });
+    return handleResponse(res);
+  },
+
+  async listGoogleDriveFolders(parentId = 'root', search?: string): Promise<GoogleDriveFolderListResponse> {
+    const params = new URLSearchParams({ parent_id: parentId });
+    if (search && search.trim()) params.set('search', search.trim());
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/folders?${params.toString()}`);
+    return handleResponse<GoogleDriveFolderListResponse>(res);
+  },
+
+  async createGoogleDriveFolder(name: string, parentId = 'root'): Promise<{ id: string; name: string; parents: string[] }> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/folders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, parent_id: parentId })
+    });
+    return handleResponse(res);
+  },
+
+  async checkGoogleDriveDuplicate(downloadId: string, folderId = 'root'): Promise<GoogleDriveDuplicateCheck> {
+    const params = new URLSearchParams({ download_id: downloadId, folder_id: folderId });
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/check-duplicate?${params.toString()}`);
+    return handleResponse<GoogleDriveDuplicateCheck>(res);
+  },
+
+  async startGoogleDriveUpload(data: {
+    download_id: string;
+    folder_id: string;
+    folder_name: string;
+    conflict_mode?: 'keep_both' | 'overwrite' | 'rename';
+    chunk_size_mb?: number | null;
+  }): Promise<GoogleDriveUploadItem> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    return handleResponse<GoogleDriveUploadItem>(res);
+  },
+
+  async listGoogleDriveUploads(limit = 100): Promise<GoogleDriveUploadItem[]> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/uploads?limit=${limit}`);
+    return handleResponse<GoogleDriveUploadItem[]>(res);
+  },
+
+  async cancelGoogleDriveUpload(uploadId: string): Promise<{ success: boolean; id: string; status: string }> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/uploads/${uploadId}/cancel`, {
+      method: 'POST'
+    });
+    return handleResponse(res);
+  },
+
+  async retryGoogleDriveUpload(uploadId: string): Promise<GoogleDriveUploadItem> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/uploads/${uploadId}/retry`, {
+      method: 'POST'
+    });
+    return handleResponse<GoogleDriveUploadItem>(res);
+  },
+
+  async verifyGoogleDriveUpload(uploadId: string): Promise<GoogleDriveUploadItem> {
+    const res = await authFetch(`${getApiBaseUrl()}/google-drive/uploads/${uploadId}/verify`, {
+      method: 'POST'
+    });
+    return handleResponse<GoogleDriveUploadItem>(res);
   }
 };

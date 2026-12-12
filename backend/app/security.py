@@ -15,7 +15,8 @@ SAVO_API_KEY = os.environ.get("SAVO_API_KEY", "").strip()
 
 # Rate limiting and threshold configurations
 SAVO_RATE_LIMIT_PER_MINUTE = int(os.environ.get("SAVO_RATE_LIMIT_PER_MINUTE", "60"))
-SAVO_MAX_DURATION_SECONDS = int(os.environ.get("SAVO_MAX_DURATION_SECONDS", "14400"))  # 4 hours
+SAVO_MAX_DURATION_SECONDS = int(os.environ.get("SAVO_MAX_DURATION_SECONDS", "86400"))  # 24 hours max source duration
+SAVO_MAX_CLIP_DURATION_SECONDS = int(os.environ.get("SAVO_MAX_CLIP_DURATION_SECONDS", "14400"))  # 4 hours max single clip
 SAVO_MAX_QUEUE_ITEMS = int(os.environ.get("SAVO_MAX_QUEUE_ITEMS", "50"))
 SAVO_MAX_BODY_BYTES = int(os.environ.get("SAVO_MAX_BODY_BYTES", "1048576"))  # 1 MB
 

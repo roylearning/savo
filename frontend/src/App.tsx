@@ -18,7 +18,7 @@ export const App: React.FC = () => {
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
 
-  const { queue, history, wsConnected, refreshAll } = useDownloads();
+  const { queue, history, gdriveUploads, wsConnected, refreshAll } = useDownloads();
   const { user, storage, login, register, logout, refreshUser } = useAuth();
 
   const loadSystemStatus = async () => {
@@ -43,8 +43,8 @@ export const App: React.FC = () => {
         };
       case 'cutter':
         return {
-          title: 'YouTube Clip Cutter Studio',
-          description: 'Extract high-precision video segments directly from YouTube with zero full-video download overhead.'
+          title: 'Clip Cutter',
+          description: 'Extract high-precision video segments directly without full-video download overhead.'
         };
       case 'queue':
         return {
@@ -164,16 +164,20 @@ export const App: React.FC = () => {
             />
           )}
 
-          {currentTab === 'cutter' && (
+          <div className={currentTab === 'cutter' ? 'block' : 'hidden'}>
             <ClipCutterView
+              isActive={currentTab === 'cutter'}
+              queue={queue}
+              history={history}
               onClipCreated={() => {
                 refreshAll();
                 refreshUser();
-                setCurrentTab('queue');
               }}
+              onNavigateToQueue={() => setCurrentTab('queue')}
+              onNavigateToHistory={() => setCurrentTab('history')}
               onRequireAuth={() => setAuthModalOpen(true)}
             />
-          )}
+          </div>
 
           {currentTab === 'queue' && (
             <DownloadQueue
@@ -186,6 +190,8 @@ export const App: React.FC = () => {
           {currentTab === 'history' && (
             <DownloadHistory
               history={history}
+              gdriveUploads={gdriveUploads}
+              storage={storage}
               onRefresh={() => {
                 refreshAll();
                 refreshUser();

@@ -43,6 +43,9 @@ class VideoMetadataResponse(BaseModel):
     channel: Optional[str] = None
     duration: Optional[int] = None
     duration_string: Optional[str] = None
+    is_live: bool = False
+    was_live: bool = False
+    live_status: Optional[str] = None
     thumbnail: Optional[str] = None
     view_count: Optional[int] = None
     upload_date: Optional[str] = None
@@ -69,10 +72,20 @@ class ClipCreateRequest(BaseModel):
     thumbnail: Optional[str] = None
     start_time: str  # Format: "HH:MM:SS" or "MM:SS" or float seconds as string
     end_time: str    # Format: "HH:MM:SS" or "MM:SS" or float seconds as string
+    media_type: str = "video"         # "video" or "audio"
     cut_mode: str = "frame_accurate"  # "stream_copy" or "frame_accurate"
     export_mode: str = "original"     # "original" or "universal"
-    output_format: str = "mp4"        # "mp4" or "webm"
+    output_format: str = "mp4"        # "mp4", "webm", "mp3", "m4a", "wav"
+    audio_format: str = "mp3"         # "mp3", "m4a", "wav" when media_type == "audio"
     selected_quality: str = "best"    # "best", "1080", "720", etc.
+
+    @field_validator("media_type")
+    @classmethod
+    def validate_media_type(cls, v: str) -> str:
+        clean = (v or "video").lower().strip()
+        if clean not in ["video", "audio"]:
+            raise ValueError("media_type must be either 'video' or 'audio'.")
+        return clean
 
     @field_validator("export_mode")
     @classmethod
@@ -82,12 +95,21 @@ class ClipCreateRequest(BaseModel):
             raise ValueError("export_mode must be either 'original' or 'universal'.")
         return clean
 
+    @field_validator("audio_format")
+    @classmethod
+    def validate_audio_format(cls, v: str) -> str:
+        clean = (v or "mp3").lower().strip()
+        if clean not in ["mp3", "m4a", "wav"]:
+            raise ValueError("audio_format must be one of 'mp3', 'm4a', or 'wav'.")
+        return clean
+
 
 class ClipEstimateResponse(BaseModel):
     start_seconds: float
     end_seconds: float
     duration_seconds: float
     duration_formatted: str
+    media_type: str = "video"
     cut_mode: str
     export_mode: str = "original"
     output_format: str
@@ -126,6 +148,8 @@ class DownloadItemResponse(BaseModel):
     user_id: Optional[str] = "local"
     file_size: int = 0
     error_message: Optional[str] = None
+    file_exists: Optional[bool] = None
+    category: Optional[str] = None
     logs: List[Dict[str, Any]] = []
     created_at: str
     completed_at: Optional[str] = None

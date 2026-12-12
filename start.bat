@@ -1,12 +1,12 @@
 @echo off
 setlocal enabledelayedexpansion
-title SAVO — Universal Media Downloader
+title SAVO - Universal Media Downloader
 
 :: 1. Force working directory to this script's directory
 cd /d "%~dp0"
 
 echo ====================================================================
-echo                   SAVO — Universal Media Downloader
+echo                   SAVO - Universal Media Downloader
 echo                         Save what you love.
 echo ====================================================================
 echo.
@@ -15,11 +15,11 @@ echo.
 set "PY_EXE="
 if exist ".venv\Scripts\python.exe" (
     set "PY_EXE=.venv\Scripts\python.exe"
-    echo [OK] Using dedicated virtual environment (.venv)
+    echo [OK] Using dedicated virtual environment ^(.venv^)
 ) else (
     where python >nul 2>&1
     if !ERRORLEVEL! EQU 0 (
-        echo [INFO] Initializing dedicated virtual environment (.venv)...
+        echo [INFO] Initializing dedicated virtual environment ^(.venv^)...
         python -m venv --system-site-packages .venv
         if exist ".venv\Scripts\python.exe" (
             set "PY_EXE=.venv\Scripts\python.exe"
@@ -31,14 +31,14 @@ if exist ".venv\Scripts\python.exe" (
     ) else (
         echo [FATAL ERROR] Python was not found on your system!
         echo Please install Python 3.10+ from https://www.python.org/
-        echo Make sure to check "Add Python to PATH" during installation.
+        echo Make sure to check 'Add Python to PATH' during installation.
         echo.
         pause
         exit /b 1
     )
 )
 
-:: 3. Check Node.js
+:: 3. Verify Node.js presence
 where node >nul 2>&1
 if !ERRORLEVEL! EQU 0 (
     for /f "tokens=*" %%v in ('node --version') do echo [OK] Node.js runtime detected: %%v
@@ -85,9 +85,20 @@ echo [OK] Backend dependencies verified.
 :: 6. Launch the server supervisor
 echo.
 "%PY_EXE%" run.py
+set "SERVER_EXIT=!ERRORLEVEL!"
 
-if !ERRORLEVEL! NEQ 0 (
+if exist ".server.intentional_exit" (
+    del /f /q ".server.intentional_exit" >nul 2>&1
     echo.
-    echo [ERROR] Server exited with an error code: !ERRORLEVEL!
+    echo ====================================================================
+    echo [OK] SAVO stopped successfully.
+    echo ====================================================================
+    exit /b 0
+)
+
+if !SERVER_EXIT! NEQ 0 (
+    echo.
+    echo [ERROR] Server exited with an error code: !SERVER_EXIT!
     pause
+    exit /b !SERVER_EXIT!
 )

@@ -6,6 +6,7 @@ import sqlite3
 import uuid
 import secrets
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -13,15 +14,24 @@ from typing import List, Optional, Dict, Any, Tuple
 from .config import DB_PATH
 
 
+@contextmanager
 def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
     with get_db() as conn:
         cursor = conn.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
+        cursor.execute("PRAGMA busy_timeout=5000;")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY,
@@ -105,7 +115,90 @@ def init_db():
                 FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
             )
         """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS google_drive_accounts (
+                user_id TEXT PRIMARY KEY,
+                google_email TEXT,
+                google_name TEXT,
+                encrypted_tokens TEXT NOT NULL,
+                last_folder_id TEXT DEFAULT 'root',
+                last_folder_name TEXT DEFAULT 'My Drive',
+                connected_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS google_drive_uploads (
+                id TEXT PRIMARY KEY,
+                download_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                folder_name TEXT DEFAULT 'My Drive',
+                filename TEXT NOT NULL,
+                file_size INTEGER DEFAULT 0,
+                uploaded_bytes INTEGER DEFAULT 0,
+                progress_percent REAL DEFAULT 0.0,
+                status TEXT NOT NULL,
+                drive_file_id TEXT,
+                drive_web_link TEXT,
+                metadata_verified INTEGER DEFAULT 0,
+                verified_size INTEGER DEFAULT 0,
+                mime_type TEXT,
+                processing_status TEXT DEFAULT 'not_applicable',
+                drive_session_uri TEXT,
+                error_message TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("PRAGMA table_info(google_drive_uploads)")
+        gd_cols = [row["name"] for row in cursor.fetchall()]
+        if "metadata_verified" not in gd_cols:
+            cursor.execute("ALTER TABLE google_drive_uploads ADD COLUMN metadata_verified INTEGER DEFAULT 0")
+        if "verified_size" not in gd_cols:
+            cursor.execute("ALTER TABLE google_drive_uploads ADD COLUMN verified_size INTEGER DEFAULT 0")
+        if "mime_type" not in gd_cols:
+            cursor.execute("ALTER TABLE google_drive_uploads ADD COLUMN mime_type TEXT")
+        if "processing_status" not in gd_cols:
+            cursor.execute("ALTER TABLE google_drive_uploads ADD COLUMN processing_status TEXT DEFAULT 'not_applicable'")
+        if "drive_session_uri" not in gd_cols:
+            cursor.execute("ALTER TABLE google_drive_uploads ADD COLUMN drive_session_uri TEXT")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gdrive_uploads_user ON google_drive_uploads(user_id, created_at DESC)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_gdrive_uploads_dl ON google_drive_uploads(download_id)")
         conn.commit()
+
+
+def classify_download_item(d: Dict[str, Any]) -> str:
+    """
+    Classifies a download record into one of three distinct categories:
+    - 'clips': Clip Cutter video clips (Original and Universal cut modes)
+    - 'audio': Audio-only downloads & Audio-only clip extracts (MP3, M4A, WAV, etc.)
+    - 'videos': Full Video downloads (Analyzer & Download complete releases)
+    """
+    mode = (d.get("download_mode") or "").lower()
+    quality = (d.get("selected_quality") or "").lower()
+    path = (d.get("output_path") or "").lower().replace("\\", "/")
+    title = (d.get("title") or "").lower()
+
+    # 1. Audio Downloads (including Audio-Only Clip Cutter exports)
+    if (
+        mode in ("audio", "clip_audio")
+        or quality == "audio"
+        or "/audio/" in path
+        or path.endswith((".mp3", ".m4a", ".wav", ".flac", ".opus", ".aac"))
+    ):
+        return "audio"
+
+    # 2. Clip Cutter (Video Clips)
+    if mode.startswith("clip") or "/clips/" in path or "[clip-" in path or "[clip-" in title or "clip [" in title:
+        return "clips"
+
+    # 3. Full Video Downloads
+    return "videos"
 
 
 def _format_item(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
@@ -118,8 +211,20 @@ def _format_item(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
     except Exception:
         d["logs"] = []
 
-    # Sanitize output_path to prevent revealing server internal filesystem paths
+    # Assign category based on reliable metadata
+    d["category"] = classify_download_item(d)
+
+    # Check if physical output file exists on disk
     raw_path = d.get("output_path")
+    if raw_path and d.get("status") == "completed":
+        try:
+            d["file_exists"] = Path(raw_path).resolve().is_file()
+        except Exception:
+            d["file_exists"] = False
+    else:
+        d["file_exists"] = False
+
+    # Sanitize output_path to prevent revealing server internal filesystem paths
     if raw_path:
         try:
             from .config import settings_manager
@@ -248,24 +353,42 @@ class DownloadRepository:
             return [_format_item(r) for r in cursor.fetchall()]
 
     @staticmethod
-    def get_history(user_id: Optional[str] = None, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+    def get_history(user_id: Optional[str] = None, limit: int = 50, offset: int = 0, category: Optional[str] = None) -> List[Dict[str, Any]]:
         with get_db() as conn:
             cursor = conn.cursor()
+            query = "SELECT * FROM downloads WHERE status IN ('completed', 'failed', 'cancelled')"
+            params: list = []
+
             if user_id:
-                cursor.execute("""
-                    SELECT * FROM downloads
-                    WHERE status IN ('completed', 'failed', 'cancelled') AND user_id = ?
-                    ORDER BY created_at DESC
-                    LIMIT ? OFFSET ?
-                """, (user_id, limit, offset))
-            else:
-                cursor.execute("""
-                    SELECT * FROM downloads
-                    WHERE status IN ('completed', 'failed', 'cancelled')
-                    ORDER BY created_at DESC
-                    LIMIT ? OFFSET ?
-                """, (limit, offset))
-            return [_format_item(r) for r in cursor.fetchall()]
+                query += " AND user_id = ?"
+                params.append(user_id)
+
+            if category:
+                cat = category.lower().strip()
+                if cat == 'clips':
+                    query += (
+                        " AND COALESCE(download_mode, '') != 'clip_audio'"
+                        " AND COALESCE(selected_quality, '') != 'audio'"
+                        " AND COALESCE(output_path, '') NOT LIKE '%/Audio/%'"
+                        " AND COALESCE(output_path, '') NOT LIKE '%\\Audio\\%'"
+                        " AND COALESCE(output_path, '') NOT LIKE '%.mp3'"
+                        " AND COALESCE(output_path, '') NOT LIKE '%.m4a'"
+                        " AND COALESCE(output_path, '') NOT LIKE '%.wav'"
+                        " AND (COALESCE(download_mode, '') LIKE 'clip%' OR COALESCE(output_path, '') LIKE '%Clips%' OR COALESCE(output_path, '') LIKE '%[clip-%' OR COALESCE(title, '') LIKE '%[clip-%' OR COALESCE(title, '') LIKE '%clip [%')"
+                    )
+                elif cat == 'audio':
+                    query += " AND (COALESCE(download_mode, '') IN ('audio', 'clip_audio') OR COALESCE(selected_quality, '') = 'audio' OR COALESCE(output_path, '') LIKE '%/Audio/%' OR COALESCE(output_path, '') LIKE '%\\Audio\\%' OR COALESCE(output_path, '') LIKE '%.mp3' OR COALESCE(output_path, '') LIKE '%.m4a' OR COALESCE(output_path, '') LIKE '%.wav' OR COALESCE(output_path, '') LIKE '%.flac' OR COALESCE(output_path, '') LIKE '%.opus' OR COALESCE(output_path, '') LIKE '%.aac')"
+                elif cat == 'videos':
+                    query += " AND (COALESCE(download_mode, '') NOT LIKE 'clip%' AND COALESCE(output_path, '') NOT LIKE '%Clips%' AND COALESCE(output_path, '') NOT LIKE '%[clip-%' AND COALESCE(title, '') NOT LIKE '%[clip-%' AND COALESCE(title, '') NOT LIKE '%clip [%' AND COALESCE(download_mode, '') != 'audio' AND COALESCE(selected_quality, '') != 'audio' AND COALESCE(output_path, '') NOT LIKE '%/Audio/%' AND COALESCE(output_path, '') NOT LIKE '%\\Audio\\%' AND COALESCE(output_path, '') NOT LIKE '%.mp3' AND COALESCE(output_path, '') NOT LIKE '%.m4a' AND COALESCE(output_path, '') NOT LIKE '%.wav' AND COALESCE(output_path, '') NOT LIKE '%.flac' AND COALESCE(output_path, '') NOT LIKE '%.opus' AND COALESCE(output_path, '') NOT LIKE '%.aac')"
+
+            query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+
+            cursor.execute(query, tuple(params))
+            items = [_format_item(r) for r in cursor.fetchall()]
+            if category:
+                items = [item for item in items if item.get("category") == category.lower().strip()]
+            return items
 
     @staticmethod
     def get_user_storage_used(user_id: str) -> int:
@@ -559,6 +682,257 @@ class UserSettingsRepository:
             """, (user_id, current["default_quality"], current["default_mode"], current["default_audio_format"]))
             conn.commit()
             return current
+
+
+class GoogleDriveRepository:
+    """Repository for per-user Google Drive OAuth account credentials and resumable upload tracking."""
+
+    @staticmethod
+    def get_account(user_id: str) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT user_id, google_email, google_name, encrypted_tokens,
+                       last_folder_id, last_folder_name, connected_at, updated_at
+                FROM google_drive_accounts WHERE user_id = ?
+            """, (user_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def save_account(
+        user_id: str,
+        google_email: Optional[str],
+        google_name: Optional[str],
+        encrypted_tokens: str,
+        last_folder_id: str = "root",
+        last_folder_name: str = "My Drive",
+    ):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO google_drive_accounts (
+                    user_id, google_email, google_name, encrypted_tokens,
+                    last_folder_id, last_folder_name, connected_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    google_email = excluded.google_email,
+                    google_name = excluded.google_name,
+                    encrypted_tokens = excluded.encrypted_tokens,
+                    updated_at = excluded.updated_at
+            """, (user_id, google_email, google_name, encrypted_tokens, last_folder_id, last_folder_name, now, now))
+            conn.commit()
+
+    @staticmethod
+    def update_tokens(user_id: str, encrypted_tokens: str):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE google_drive_accounts SET encrypted_tokens = ?, updated_at = ? WHERE user_id = ?",
+                (encrypted_tokens, now, user_id),
+            )
+            conn.commit()
+
+    @staticmethod
+    def update_last_folder(user_id: str, folder_id: str, folder_name: str):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE google_drive_accounts SET last_folder_id = ?, last_folder_name = ?, updated_at = ? WHERE user_id = ?",
+                (folder_id or "root", folder_name or "My Drive", now, user_id),
+            )
+            conn.commit()
+
+    @staticmethod
+    def delete_account(user_id: str) -> bool:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM google_drive_accounts WHERE user_id = ?", (user_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def create_upload(
+        download_id: str,
+        user_id: str,
+        folder_id: str,
+        folder_name: str,
+        filename: str,
+        file_size: int,
+    ) -> Dict[str, Any]:
+        upload_id = "gd_" + uuid.uuid4().hex[:16]
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO google_drive_uploads (
+                    id, download_id, user_id, folder_id, folder_name, filename,
+                    file_size, uploaded_bytes, progress_percent, status,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0, 'queued', ?, ?)
+            """, (upload_id, download_id, user_id, folder_id, folder_name, filename, file_size, now, now))
+            conn.commit()
+        return GoogleDriveRepository.get_upload(upload_id)
+
+    @staticmethod
+    def get_upload(upload_id: str) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM google_drive_uploads WHERE id = ?", (upload_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def get_active_for_download(download_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM google_drive_uploads
+                WHERE download_id = ? AND user_id = ? AND status IN ('queued', 'uploading')
+                ORDER BY created_at DESC LIMIT 1
+            """, (download_id, user_id))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def update_session_uri(upload_id: str, session_uri: Optional[str]):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE google_drive_uploads
+                SET drive_session_uri = ?, updated_at = ?
+                WHERE id = ?
+            """, (session_uri, now, upload_id))
+            conn.commit()
+
+    @staticmethod
+    def update_upload_progress(upload_id: str, uploaded_bytes: int, progress_percent: float, status: str = "uploading"):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE google_drive_uploads
+                SET uploaded_bytes = ?, progress_percent = ?, status = ?, updated_at = ?
+                WHERE id = ?
+            """, (int(uploaded_bytes), float(progress_percent), status, now, upload_id))
+            conn.commit()
+
+    @staticmethod
+    def mark_upload_completed(
+        upload_id: str,
+        drive_file_id: str,
+        drive_web_link: str,
+        file_size: int,
+        metadata_verified: bool = False,
+        verified_size: Optional[int] = None,
+        mime_type: Optional[str] = None,
+        processing_status: str = "not_applicable",
+    ):
+        now = datetime.now(timezone.utc).isoformat()
+        vsize = int(verified_size if verified_size is not None else file_size)
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE google_drive_uploads
+                SET status = 'completed', progress_percent = 100.0,
+                    uploaded_bytes = ?, drive_file_id = ?, drive_web_link = ?,
+                    metadata_verified = ?, verified_size = ?, mime_type = ?, processing_status = ?,
+                    drive_session_uri = NULL, error_message = NULL, updated_at = ?
+                WHERE id = ?
+            """, (
+                int(file_size),
+                drive_file_id,
+                drive_web_link,
+                1 if metadata_verified else 0,
+                vsize,
+                mime_type,
+                processing_status or "not_applicable",
+                now,
+                upload_id,
+            ))
+            conn.commit()
+
+    @staticmethod
+    def update_upload_verification(
+        upload_id: str,
+        metadata_verified: bool,
+        verified_size: int,
+        mime_type: Optional[str],
+        processing_status: str,
+        drive_web_link: Optional[str] = None,
+    ):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            if drive_web_link:
+                cursor.execute("""
+                    UPDATE google_drive_uploads
+                    SET metadata_verified = ?, verified_size = ?, mime_type = ?,
+                        processing_status = ?, drive_web_link = ?, updated_at = ?
+                    WHERE id = ?
+                """, (1 if metadata_verified else 0, int(verified_size), mime_type, processing_status, drive_web_link, now, upload_id))
+            else:
+                cursor.execute("""
+                    UPDATE google_drive_uploads
+                    SET metadata_verified = ?, verified_size = ?, mime_type = ?,
+                        processing_status = ?, updated_at = ?
+                    WHERE id = ?
+                """, (1 if metadata_verified else 0, int(verified_size), mime_type, processing_status, now, upload_id))
+            conn.commit()
+
+    @staticmethod
+    def mark_upload_failed(upload_id: str, error_message: str):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE google_drive_uploads
+                SET status = 'failed', error_message = ?, updated_at = ?
+                WHERE id = ?
+            """, (error_message, now, upload_id))
+            conn.commit()
+
+    @staticmethod
+    def mark_upload_cancelled(upload_id: str):
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE google_drive_uploads
+                SET status = 'cancelled', error_message = 'Upload cancelled by user', updated_at = ?
+                WHERE id = ?
+            """, (now, upload_id))
+            conn.commit()
+
+    @staticmethod
+    def list_user_uploads(user_id: Optional[str], limit: int = 100) -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            if user_id:
+                cursor.execute("""
+                    SELECT * FROM google_drive_uploads
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                """, (user_id, limit))
+            else:
+                cursor.execute("SELECT * FROM google_drive_uploads ORDER BY created_at DESC LIMIT ?", (limit,))
+            return [dict(r) for r in cursor.fetchall()]
+
+    @staticmethod
+    def recover_interrupted_uploads():
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE google_drive_uploads
+                SET status = 'failed', error_message = 'Upload interrupted by server restart. Click Retry to upload again.', updated_at = ?
+                WHERE status IN ('queued', 'uploading')
+            """, (now,))
+            conn.commit()
 
 
 init_db()

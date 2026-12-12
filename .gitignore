@@ -33,13 +33,18 @@ venv.bak/
 
 # Database & State
 *.db
+*.db-wal
+*.db-shm
 *.sqlite3
 *.sqlite
 app_data.db
 app_data.db.bak
 *.bak
+*_backup/
 downloads.db
 .server.pid
+.server.stop
+.server.intentional_exit
 
 # Logs & Temporary files
 *.log
@@ -47,11 +52,17 @@ downloads.db
 Thumbs.db
 tmp/
 temp/
+scratch/
 
 # Environment secrets
 .env
 .env.local
 .env.*.local
+*.dpapi
+.local_savo/
+google_client_secret.json
+client_secret*.json
+google_oauth_client.*
 
 # Third-party binaries
 yt-dlp.exe
