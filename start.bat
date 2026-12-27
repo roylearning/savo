@@ -5,8 +5,7 @@ title SAVO - Launcher
 :: 1. Resolve project directories (handles paths with spaces)
 set "BACKEND_DIR=%~dp0"
 if "%BACKEND_DIR:~-1%"=="\" set "BACKEND_DIR=%BACKEND_DIR:~0,-1%"
-for %%I in ("%BACKEND_DIR%\..") do set "PARENT_DIR=%%~fI"
-set "FRONTEND_DIR=%PARENT_DIR%\savo-aistudio"
+set "FRONTEND_DIR=%BACKEND_DIR%\frontend"
 
 cd /d "%BACKEND_DIR%"
 
@@ -19,11 +18,10 @@ echo Backend:  "%BACKEND_DIR%" ^(http://127.0.0.1:8000^)
 echo Frontend: "%FRONTEND_DIR%" ^(http://127.0.0.1:3000^)
 echo.
 
-:: 2. Verify new savo-aistudio frontend exists
+:: 2. Verify frontend exists
 if not exist "%FRONTEND_DIR%\package.json" (
-    echo [FATAL ERROR] New frontend not found at:
+    echo [FATAL ERROR] Frontend not found at:
     echo   "%FRONTEND_DIR%"
-    echo Make sure the savo-aistudio folder is beside "my yt downloader".
     echo.
     pause
     exit /b 1

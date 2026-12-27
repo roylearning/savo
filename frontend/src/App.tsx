@@ -1,282 +1,963 @@
-import React, { useState, useEffect } from 'react';
-import { PlaySquare, Download, History, Settings, LogIn, User, HardDrive, LogOut, Scissors } from 'lucide-react';
-import { Sidebar } from './components/Sidebar';
-import { Header } from './components/Header';
-import { UrlAnalyzer } from './components/UrlAnalyzer';
-import { ClipCutterView } from './components/ClipCutterView';
-import { DownloadQueue } from './components/DownloadQueue';
-import { DownloadHistory } from './components/DownloadHistory';
-import { SettingsView } from './components/SettingsView';
-import { AuthModal } from './components/AuthModal';
-import { useDownloads } from './hooks/useDownloads';
-import { useAuth } from './hooks/useAuth';
-import { SystemStatus } from './types';
-import { api } from './api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, MotionConfig } from 'motion/react';
+import type {
+  AudioFormat,
+  DownloadRecord,
+  DriveItem,
+  MediaMode,
+  NavSection,
+  SavoSettings,
+  ThemePreference,
+  VideoFormat,
+  VideoMetadata,
+  VideoResolution,
+} from './types/savo';
+import {
+  DEFAULT_HERO_BACKDROP,
+  DEFAULT_SETTINGS,
+} from './data/mockCatalog';
+import {
+  parseMediaUrl,
+} from './utils/mediaParser';
+import {
+  backendValueToResolution,
+  formatSecondsToHMS,
+  mapBackendDownloadToRecord,
+  mapBackendMetadataToVideo,
+  mapBackendUploadToDriveItem,
+  resolutionToBackendValue,
+  savoApi,
+} from './services/savoApi';
+import { useSavoBackend } from './hooks/useSavoBackend';
+import {
+  formatHashForSection,
+  normalizeBackdropIntensity,
+  parseSectionFromHash,
+  VALID_SECTIONS,
+} from './utils/navigation';
+import { isValidThemePreference, resolveEffectiveTheme } from './utils/theme';
+import { useLiquidGlassPointer } from './utils/liquidGlassPointer';
+import { CinematicBackdrop } from './components/CinematicBackdrop';
+import { Navbar } from './components/Navbar';
+import { HomeSection } from './components/HomeSection';
+import { AnalyzerSection } from './components/AnalyzerSection';
+import { ClipCutterSection } from './components/ClipCutterSection';
+import { HistorySection } from './components/HistorySection';
+import { DriveSection, type SelectedDriveFolder } from './components/DriveSection';
+import { SettingsSection } from './components/SettingsSection';
 
-export const App: React.FC = () => {
-  const [currentTab, setCurrentTab] = useState<string>('analyzer');
-  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
+const STORAGE_KEYS = {
+  settings: 'savo_proto_settings_v1',
+  driveFolder: 'savo_drive_dest_folder_v1',
+};
 
-  const { queue, history, gdriveUploads, wsConnected, refreshAll } = useDownloads();
-  const { user, storage, login, register, logout, refreshUser } = useAuth();
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
 
-  const loadSystemStatus = async () => {
-    try {
-      const data = await api.getSystemStatus();
-      setSystemStatus(data);
-    } catch (e) {
-      // Local or remote status query
+const PAGE_FLOW_EASE = [0.22, 1, 0.36, 1] as const;
+
+const pageFlowVariants = {
+  enter: (custom: { dir: 1 | -1; reduced: boolean }) =>
+    custom.reduced
+      ? { opacity: 0 }
+      : {
+          opacity: 0,
+          x: custom.dir * 28,
+          scale: 0.992,
+          filter: 'blur(5px)',
+        },
+  center: (custom: { dir: 1 | -1; reduced: boolean }) => ({
+    opacity: 1,
+    x: 0,
+    scale: 1,
+    filter: 'blur(0px)',
+    transition: {
+      duration: custom.reduced ? 0.08 : 0.38,
+      ease: PAGE_FLOW_EASE,
+    },
+  }),
+  exit: (custom: { dir: 1 | -1; reduced: boolean }) =>
+    custom.reduced
+      ? {
+          opacity: 0,
+          transition: { duration: 0.06, ease: PAGE_FLOW_EASE },
+        }
+      : {
+          opacity: 0,
+          x: custom.dir * -22,
+          scale: 0.994,
+          filter: 'blur(4px)',
+          pointerEvents: 'none' as const,
+          transition: {
+            duration: 0.3,
+            ease: PAGE_FLOW_EASE,
+          },
+        },
+};
+
+export default function App() {
+  const [navState, setNavState] = useState<{
+    section: NavSection;
+    dir: 1 | -1;
+    count: number;
+  }>(() => ({
+    section: typeof window !== 'undefined' ? parseSectionFromHash(window.location.hash) : 'home',
+    dir: 1,
+    count: 0,
+  }));
+  const activeSection = navState.section;
+  const transitionDir = navState.dir;
+  const navCount = navState.count;
+  const [urlInput, setUrlInput] = useState('');
+  const [activeVideo, setActiveVideo] = useState<VideoMetadata | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [settings, setSettings] = useState<SavoSettings>(() => {
+    const saved = readStorage<Partial<SavoSettings>>(STORAGE_KEYS.settings, {});
+    return {
+      ...DEFAULT_SETTINGS,
+      ...saved,
+      themePreference: isValidThemePreference(saved.themePreference)
+        ? saved.themePreference
+        : 'default',
+      backdropDimness: normalizeBackdropIntensity(saved.backdropDimness),
+    };
+  });
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : true,
+  );
+  const [systemReduceMotion, setSystemReduceMotion] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
+  const [isSyncingDrive, setIsSyncingDrive] = useState(false);
+  const [selectedDriveFolder, setSelectedDriveFolder] = useState<SelectedDriveFolder | null>(() => {
+    const saved = readStorage<unknown>(STORAGE_KEYS.driveFolder, null);
+    if (
+      saved &&
+      typeof saved === 'object' &&
+      typeof (saved as SelectedDriveFolder).id === 'string' &&
+      typeof (saved as SelectedDriveFolder).name === 'string'
+    ) {
+      return saved as SelectedDriveFolder;
     }
+    return null;
+  });
+  const [toast, setToast] = useState<string | null>(null);
+
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const settingsHydratedRef = useRef(false);
+  const autoBackedUpIdsRef = useRef<Set<string>>(new Set());
+  const autoBackupConfigRef = useRef({
+    enabled: false,
+    connected: false,
+    needsReconnect: false,
+    selectedFolder: null as SelectedDriveFolder | null,
+  });
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  const startSingleDriveUpload = useCallback(
+    async (downloadId: string, kind: 'video' | 'audio' | 'clip', silent = false) => {
+      // Honor user's manually selected Drive folder ID verbatim; only auto-route when set to Auto
+      const target = selectedDriveFolder
+        ? { id: selectedDriveFolder.id, name: selectedDriveFolder.name }
+        : await savoApi.ensureGoogleDriveFolder(
+            kind === 'audio' ? 'Audio Stems' : kind === 'clip' ? 'Trimmed Clips' : '4K Masters',
+            'root',
+          );
+      await savoApi.startGoogleDriveUpload({
+        download_id: downloadId,
+        folder_id: target.id,
+        folder_name: target.name,
+        conflict_mode: 'rename',
+      });
+      if (!silent) showToast(`Uploading to ${target.name}`);
+    },
+    [selectedDriveFolder, showToast],
+  );
+
+  const backend = useSavoBackend({
+    onDownloadCompleted: (data) => {
+      setErrorMsg(null);
+      showToast('Saved to History');
+      const id = typeof data?.id === 'string' ? data.id : null;
+      const cfg = autoBackupConfigRef.current;
+      if (
+        id &&
+        cfg.enabled &&
+        cfg.connected &&
+        !cfg.needsReconnect &&
+        !autoBackedUpIdsRef.current.has(id)
+      ) {
+        autoBackedUpIdsRef.current.add(id);
+        const outPath = typeof data?.output_path === 'string' ? data.output_path.toLowerCase() : '';
+        const inferredKind: 'video' | 'audio' | 'clip' = outPath.includes('\\audio\\') || outPath.includes('/audio/')
+          ? 'audio'
+          : outPath.includes('\\clips\\') || outPath.includes('/clips/') || outPath.includes('[clip-')
+            ? 'clip'
+            : 'video';
+        void startSingleDriveUpload(id, inferredKind, true).catch(() => {
+          // Keep user notified cleanly without blocking download completion
+          autoBackedUpIdsRef.current.delete(id);
+        });
+      }
+    },
+    onDownloadFailed: (msg) => {
+      const concise = msg.replace(/\s+/g, ' ').trim();
+      setErrorMsg(concise.length > 260 ? `${concise.slice(0, 260)}...` : concise);
+      showToast(`Download failed: ${concise.slice(0, 80)}`);
+    },
+    onDownloadCancelled: () => showToast('Download cancelled'),
+    onDriveCompleted: () => showToast('Uploaded to Google Drive'),
+    onDriveFailed: (msg) => showToast(msg.slice(0, 80)),
+  });
+
+  autoBackupConfigRef.current = {
+    enabled: settings.autoSyncDrive,
+    connected: Boolean(backend.driveStatus?.connected),
+    needsReconnect: Boolean(backend.driveStatus?.needs_reconnect),
+    selectedFolder: selectedDriveFolder,
   };
 
   useEffect(() => {
-    loadSystemStatus();
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.driveFolder, JSON.stringify(selectedDriveFolder));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [selectedDriveFolder]);
+
+  // Latest Google Drive upload record per download_id (prevents duplicate uploads & drives History icon state)
+  const driveUploadsByDownloadId = useMemo(() => {
+    const map = new Map<string, (typeof backend.driveUploads)[number]>();
+    for (const u of backend.driveUploads) {
+      if (!u.download_id) continue;
+      const prev = map.get(u.download_id);
+      if (!prev) {
+        map.set(u.download_id, u);
+      } else if (u.status === 'completed' && prev.status !== 'completed') {
+        map.set(u.download_id, u);
+      } else if (
+        (u.status === 'uploading' || u.status === 'queued') &&
+        prev.status !== 'completed'
+      ) {
+        map.set(u.download_id, u);
+      }
+    }
+    return map;
+  }, [backend.driveUploads]);
+
+  const syncedDownloadIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of backend.driveUploads) {
+      if (u.status === 'completed' && u.download_id) {
+        set.add(u.download_id);
+      }
+    }
+    return set;
+  }, [backend.driveUploads]);
+
+  const history = useMemo<DownloadRecord[]>(
+    () =>
+      backend.historyItems
+        .filter((item) => item.status === 'completed')
+        .map((item) => mapBackendDownloadToRecord(item, syncedDownloadIds)),
+    [backend.historyItems, syncedDownloadIds],
+  );
+
+  const driveItems = useMemo<DriveItem[]>(() => {
+    const historyById = new Map(history.map((h) => [h.id, h]));
+    return backend.driveUploads
+      .filter((u) => u.status === 'completed')
+      .map((u) => mapBackendUploadToDriveItem(u, historyById));
+  }, [backend.driveUploads, history]);
+
+  const downloadState = useMemo(
+    () => ({
+      status: backend.activeDownload.status,
+      progress: backend.activeDownload.progress,
+      label: backend.activeDownload.label,
+    }),
+    [backend.activeDownload],
+  );
+
+  // Hydrate server-backed defaults once backend is reachable (preserves local UI theme prefs)
+  useEffect(() => {
+    if (!backend.backendOnline || settingsHydratedRef.current) return;
+    settingsHydratedRef.current = true;
+    Promise.all([
+      savoApi.getUserSettings().catch(() => null),
+      savoApi.getSettings().catch(() => null),
+    ]).then(([userCfg, sysCfg]) => {
+      setSettings((prev) => {
+        const next: SavoSettings = { ...prev };
+        if (userCfg?.default_quality) {
+          next.defaultResolution = backendValueToResolution(userCfg.default_quality);
+        }
+        if (userCfg?.default_audio_format) {
+          const af = userCfg.default_audio_format.toUpperCase();
+          if (af === 'FLAC' || af === 'WAV' || af === 'M4A' || af === 'MP3') {
+            next.defaultAudioFormat = af;
+          }
+        }
+        if (sysCfg?.download_dir) {
+          next.downloadDirectory = sysCfg.download_dir;
+        }
+        return next;
+      });
+    });
+  }, [backend.backendOnline]);
+
+  // Listen for OAuth popup completion callback
+  useEffect(() => {
+    const onMessage = (evt: MessageEvent) => {
+      const data = evt.data as { type?: string; success?: boolean; google_email?: string; error?: string } | null;
+      if (!data || data.type !== 'savo_gdrive_oauth') return;
+      if (data.success) {
+        void backend.refreshDrive();
+        showToast(data.google_email ? `Connected ${data.google_email}` : 'Google Drive connected');
+      } else if (data.error) {
+        showToast(`Drive auth failed: ${data.error}`);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [backend.refreshDrive, showToast]);
+
+  const commitSection = useCallback((next: NavSection) => {
+    setNavState((prev) => {
+      if (prev.section === next) return prev;
+      const prevIdx = VALID_SECTIONS.indexOf(prev.section);
+      const nextIdx = VALID_SECTIONS.indexOf(next);
+      return {
+        section: next,
+        dir: nextIdx >= prevIdx ? 1 : -1,
+        count: prev.count + 1,
+      };
+    });
   }, []);
 
-  const getTabHeader = () => {
-    switch (currentTab) {
-      case 'analyzer':
-        return {
-          title: 'Media Analyzer & Download',
-          description: 'Inspect video streams, select genuine resolutions, and download in original or editing format.'
-        };
-      case 'cutter':
-        return {
-          title: 'Clip Cutter',
-          description: 'Extract high-precision video segments directly without full-video download overhead.'
-        };
-      case 'queue':
-        return {
-          title: 'Active Download Queue',
-          description: 'Real-time download speeds, FFmpeg stream multiplexing, and progress tracking.'
-        };
-      case 'history':
-        return {
-          title: 'Download History & User Storage',
-          description: 'Browse completed media downloads, stream files, and manage your account storage quota.'
-        };
-      case 'settings':
-        return {
-          title: user?.role === 'admin' ? 'Engine, System & User Preferences' : 'User Account & Preferences',
-          description: user?.role === 'admin'
-            ? 'Manage yt-dlp, FFmpeg paths, server concurrency, and personal download preferences.'
-            : 'Configure your default format, video quality, and account settings.'
-        };
-      default:
-        return {
-          title: 'SAVO',
-          description: 'Universal Media Downloader — Save what you love.'
-        };
-    }
-  };
+  // Sync browser back & forward navigation via hash history
+  useEffect(() => {
+    const onHashOrPop = () => {
+      const next = parseSectionFromHash(window.location.hash);
+      commitSection(next);
+    };
+    window.addEventListener('popstate', onHashOrPop);
+    window.addEventListener('hashchange', onHashOrPop);
+    return () => {
+      window.removeEventListener('popstate', onHashOrPop);
+      window.removeEventListener('hashchange', onHashOrPop);
+    };
+  }, [commitSection]);
 
-  const handleOpenFolder = async () => {
-    try {
-      if (history.length > 0) {
-        await api.openDownloadFolder(history[0].id);
-      } else {
-        window.alert('No files downloaded yet. Completed files will appear in your history.');
+  const navigateTo = useCallback(
+    (section: NavSection) => {
+      commitSection(section);
+      const targetHash = formatHashForSection(section);
+      if (window.location.hash !== targetHash) {
+        window.history.pushState({ section }, '', targetHash);
       }
-    } catch (err: any) {
-      console.error('Error opening folder:', err);
-    }
-  };
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    },
+    [commitSection],
+  );
 
-  const headerInfo = getTabHeader();
+  // Listen live to operating system appearance & reduced motion preferences
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const darkMql = window.matchMedia('(prefers-color-scheme: dark)');
+    const motionMql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onDark = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    const onMotion = (e: MediaQueryListEvent) => setSystemReduceMotion(e.matches);
+    setSystemPrefersDark(darkMql.matches);
+    setSystemReduceMotion(motionMql.matches);
+    darkMql.addEventListener('change', onDark);
+    motionMql.addEventListener('change', onMotion);
+    return () => {
+      darkMql.removeEventListener('change', onDark);
+      motionMql.removeEventListener('change', onMotion);
+    };
+  }, []);
+
+  const resolvedTheme = useMemo(
+    () => resolveEffectiveTheme(settings.themePreference, systemPrefersDark),
+    [settings.themePreference, systemPrefersDark],
+  );
+
+  const effectiveReduceMotion = settings.reduceMotion || systemReduceMotion;
+  useLiquidGlassPointer(!effectiveReduceMotion);
+
+  // Apply resolved theme, functional backdrop intensity & reduced motion globally on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', resolvedTheme === 'dark');
+    root.style.colorScheme = resolvedTheme;
+    root.setAttribute('data-backdrop', settings.backdropDimness);
+    root.classList.toggle('reduced-motion', effectiveReduceMotion);
+  }, [resolvedTheme, settings.backdropDimness, effectiveReduceMotion]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [settings]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const handleThemeChange = useCallback(
+    (next: ThemePreference) => {
+      setSettings((prev) => ({ ...prev, themePreference: next }));
+      const label =
+        next === 'default'
+          ? 'System default'
+          : `${next === 'light' ? 'Light' : 'Dark'} mode`;
+      showToast(label);
+    },
+    [showToast],
+  );
+
+  const handleAnalyze = useCallback(
+    async (overrideUrl?: string) => {
+      const target = overrideUrl ?? urlInput;
+      const parsed = parseMediaUrl(target);
+      if (!parsed.valid) {
+        setErrorMsg(parsed.reason ?? 'Enter a valid video URL.');
+        return;
+      }
+
+      setErrorMsg(null);
+      setIsAnalyzing(true);
+      backend.setActiveDownload({ id: null, status: 'idle', progress: 0, label: '' });
+
+      try {
+        const meta = await savoApi.analyzeUrl(parsed.normalizedUrl);
+        const mapped = mapBackendMetadataToVideo(meta);
+        setActiveVideo(mapped);
+        showToast(`${mapped.platformName} metadata loaded`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to analyze URL.';
+        setErrorMsg(msg);
+      } finally {
+        setIsAnalyzing(false);
+      }
+    },
+    [urlInput, backend.setActiveDownload, showToast],
+  );
+
+  const handleClear = useCallback(() => {
+    setUrlInput('');
+    setActiveVideo(null);
+    setErrorMsg(null);
+    backend.setActiveDownload({ id: null, status: 'idle', progress: 0, label: '' });
+    urlInputRef.current?.focus();
+  }, [backend.setActiveDownload]);
+
+  const handleStartDownload = useCallback(
+    async (params: {
+      video: VideoMetadata;
+      mode: MediaMode;
+      resolution: VideoResolution;
+      format: VideoFormat | AudioFormat;
+      sizeMB: number;
+    }) => {
+      const label =
+        params.mode === 'video'
+          ? `Queueing ${params.resolution} ${params.format}...`
+          : `Queueing ${params.format}...`;
+
+      setErrorMsg(null);
+      backend.setActiveDownload({ id: null, status: 'downloading', stage: 'queued', progress: 0, label });
+
+      try {
+        const created = await savoApi.createDownload({
+          url: params.video.url,
+          title: params.video.title,
+          uploader: params.video.channel,
+          duration: params.video.durationSec || null,
+          thumbnail: params.video.thumbnail,
+          selected_quality: params.mode === 'audio' ? 'audio' : resolutionToBackendValue(params.resolution),
+          download_mode: params.mode === 'audio' ? 'audio' : 'original',
+          audio_format: params.mode === 'audio' ? params.format.toLowerCase() : undefined,
+          video_format: params.mode === 'video' ? params.format.toLowerCase() : undefined,
+        });
+        backend.setActiveDownload({
+          id: created.id,
+          status: 'downloading',
+          stage: created.stage || 'queued',
+          progress: Math.max(0, Math.round(created.progress_percent ?? 0)),
+          label: created.stage === 'downloading' ? 'Downloading...' : 'Queued',
+        });
+        showToast('Download queued');
+        void backend.refreshQueue();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to start download.';
+        backend.setActiveDownload({ id: null, status: 'idle', stage: 'failed', progress: 0, label: '' });
+        setErrorMsg(msg);
+        showToast(msg);
+      }
+    },
+    [backend.setActiveDownload, backend.refreshQueue, showToast],
+  );
+
+  const handleExportClip = useCallback(
+    async (params: {
+      video: VideoMetadata;
+      startSec: number;
+      endSec: number;
+      resolution: VideoResolution;
+      format: VideoFormat;
+      sizeMB: number;
+    }) => {
+      const startTime = formatSecondsToHMS(params.startSec);
+      const endTime = formatSecondsToHMS(params.endSec);
+      const payload = {
+        url: params.video.url,
+        title: params.video.title,
+        uploader: params.video.channel,
+        duration: params.video.durationSec || null,
+        thumbnail: params.video.thumbnail,
+        start_time: startTime,
+        end_time: endTime,
+        media_type: 'video' as const,
+        cut_mode: 'frame_accurate' as const,
+        export_mode: 'original' as const,
+        output_format: params.format.toLowerCase(),
+        selected_quality: resolutionToBackendValue(params.resolution),
+      };
+
+      try {
+        const validation = await savoApi.validateClip(payload);
+        if (!validation.is_valid) {
+          showToast(validation.validation_error || 'Invalid clip range.');
+          return false;
+        }
+        await savoApi.cutClip(payload);
+        showToast(`Clip queued (${startTime} – ${endTime})`);
+        void backend.refreshQueue();
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to queue clip export.';
+        showToast(msg);
+        return false;
+      }
+    },
+    [backend.refreshQueue, showToast],
+  );
+
+  const handleReopenFromHistory = useCallback(
+    (record: DownloadRecord) => {
+      setUrlInput(record.url);
+      backend.setActiveDownload({ id: null, status: 'idle', progress: 0, label: '' });
+      navigateTo('home');
+      void handleAnalyze(record.url);
+    },
+    [navigateTo, backend.setActiveDownload, handleAnalyze],
+  );
+
+  const handleDeleteHistory = useCallback(
+    async (id: string) => {
+      try {
+        await savoApi.deleteHistoryItem(id, false);
+        await backend.refreshHistory();
+        showToast('Removed');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to delete item.';
+        showToast(msg);
+      }
+    },
+    [backend.refreshHistory, showToast],
+  );
+
+  const handleCopyLink = useCallback(
+    async (url: string) => {
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch {
+        // Fallback silently in sandbox
+      }
+      showToast('Link copied');
+    },
+    [showToast],
+  );
+
+  const pendingSyncCount = useMemo(
+    () => history.filter((h) => h.status === 'completed').length,
+    [history],
+  );
+
+  const handleConnectDrive = useCallback(async () => {
+    try {
+      const oauth = await savoApi.startGoogleDriveOAuth();
+      window.open(oauth.auth_url, 'savo_gdrive_oauth', 'width=520,height=660');
+      showToast('Complete Google sign-in in the popup window');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Drive OAuth is not configured.';
+      showToast(msg);
+    }
+  }, [showToast]);
+
+  const handleDisconnectDrive = useCallback(async () => {
+    try {
+      await savoApi.disconnectGoogleDrive();
+      await backend.refreshDrive();
+      showToast('Google Drive disconnected');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to disconnect Google Drive.';
+      showToast(msg);
+    }
+  }, [backend.refreshDrive, showToast]);
+
+  const handleRetryDriveUpload = useCallback(
+    async (uploadId: string) => {
+      try {
+        await savoApi.retryGoogleDriveUpload(uploadId);
+        await backend.refreshDrive();
+        showToast('Retrying Google Drive upload');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Retry failed.';
+        showToast(msg);
+      }
+    },
+    [backend.refreshDrive, showToast],
+  );
+
+  const handleUploadHistoryItem = useCallback(
+    async (record: DownloadRecord, existingUpload?: (typeof backend.driveUploads)[number]) => {
+      if (existingUpload?.status === 'completed' || record.status === 'synced') {
+        if (existingUpload?.web_view_link) {
+          window.open(existingUpload.web_view_link, '_blank', 'noopener,noreferrer');
+        } else {
+          showToast('Already uploaded to Google Drive');
+        }
+        return;
+      }
+      if (existingUpload?.status === 'uploading' || existingUpload?.status === 'queued') {
+        return;
+      }
+
+      if (!backend.driveStatus?.connected || backend.driveStatus?.needs_reconnect) {
+        await handleConnectDrive();
+        return;
+      }
+
+      if (existingUpload && (existingUpload.status === 'failed' || existingUpload.status === 'cancelled')) {
+        await handleRetryDriveUpload(existingUpload.id);
+        return;
+      }
+
+      try {
+        await startSingleDriveUpload(record.id, record.kind, false);
+        await backend.refreshDrive();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive upload failed.';
+        showToast(msg);
+      }
+    },
+    [
+      backend.driveStatus,
+      backend.refreshDrive,
+      handleConnectDrive,
+      handleRetryDriveUpload,
+      startSingleDriveUpload,
+      showToast,
+    ],
+  );
+
+  const handleSyncPending = useCallback(async () => {
+    if (isSyncingDrive || pendingSyncCount === 0) return;
+
+    if (!backend.driveStatus?.connected || backend.driveStatus?.needs_reconnect) {
+      await handleConnectDrive();
+      return;
+    }
+
+    setIsSyncingDrive(true);
+    const unsynced = history.filter((h) => {
+      if (h.status !== 'completed') return false;
+      const existing = driveUploadsByDownloadId.get(h.id);
+      return !existing || existing.status === 'failed' || existing.status === 'cancelled';
+    });
+    let started = 0;
+
+    try {
+      for (const rec of unsynced) {
+        try {
+          await startSingleDriveUpload(rec.id, rec.kind, true);
+          started += 1;
+        } catch {
+          // Continue queuing remaining items
+        }
+      }
+      await backend.refreshDrive();
+      showToast(started > 0 ? `Uploading ${started} to Drive` : 'No files could be queued');
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  }, [
+    isSyncingDrive,
+    pendingSyncCount,
+    backend.driveStatus,
+    backend.refreshDrive,
+    driveUploadsByDownloadId,
+    handleConnectDrive,
+    startSingleDriveUpload,
+    history,
+    showToast,
+  ]);
+
+  const handleUpdateSettings = useCallback((patch: Partial<SavoSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+
+    if (patch.defaultResolution || patch.defaultAudioFormat) {
+      void savoApi
+        .updateUserSettings({
+          ...(patch.defaultResolution
+            ? { default_quality: resolutionToBackendValue(patch.defaultResolution) }
+            : {}),
+          ...(patch.defaultAudioFormat
+            ? { default_audio_format: patch.defaultAudioFormat.toLowerCase() }
+            : {}),
+        })
+        .catch(() => {});
+    }
+
+    if (patch.downloadDirectory) {
+      void savoApi
+        .updateSettings({ download_dir: patch.downloadDirectory })
+        .catch(() => {});
+    }
+  }, []);
+
+  const handleClearHistory = useCallback(async () => {
+    try {
+      const res = await savoApi.clearHistory();
+      await backend.refreshHistory();
+      showToast(`Cleared ${res.deleted_count} item${res.deleted_count === 1 ? '' : 's'}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to clear history.';
+      showToast(msg);
+    }
+  }, [backend.refreshHistory, showToast]);
+
+  const backdropSrc = activeVideo ? activeVideo.thumbnail : DEFAULT_HERO_BACKDROP;
+  const backdropAccent = activeVideo?.backdropAccent ?? 'rgba(56, 189, 248, 0.14)';
 
   return (
-    <div className="flex h-screen bg-studio-950 text-studio-100 overflow-hidden font-sans flex-col md:flex-row">
-      {/* Mobile Top Brand Bar */}
-      <div className="md:hidden flex items-center justify-between px-4 py-3 bg-studio-900 border-b border-studio-800 shrink-0">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-gold-300 via-gold-500 to-gold-700 flex items-center justify-center shadow-md shadow-gold-500/20">
-            <span className="font-extrabold text-charcoal-950 text-sm">S</span>
-          </div>
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="font-extrabold text-base tracking-wider text-white">SAVO</span>
-              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-gold-500/10 text-gold-400 border border-gold-500/30">PRO</span>
-            </div>
-          </div>
-        </div>
+    <MotionConfig reducedMotion={effectiveReduceMotion ? 'always' : 'user'}>
+      <div
+        className="relative min-h-screen w-full overflow-x-clip"
+        style={{ color: 'var(--savo-ink)' }}
+        data-section={activeSection}
+        data-theme-pref={settings.themePreference}
+        data-theme-resolved={resolvedTheme}
+        data-backdrop={settings.backdropDimness}
+        data-reduce-motion={effectiveReduceMotion ? 'true' : 'false'}
+        data-prism={settings.enable3DPrism ? 'on' : 'off'}
+      >
+        <CinematicBackdrop
+          imageUrl={backdropSrc}
+          dimness={settings.backdropDimness}
+          reduceMotion={effectiveReduceMotion}
+          theme={resolvedTheme}
+          accentColor={backdropAccent}
+        />
 
-        <div className="flex items-center gap-2">
-          {user ? (
-            <div className="flex items-center gap-1.5 bg-studio-950 border border-gold-500/30 px-2 py-1 rounded-full text-[11px]">
-              <span className="w-1.5 h-1.5 rounded-full bg-gold-400"></span>
-              <span className="text-studio-200 max-w-[90px] truncate">{user.email.split('@')[0]}</span>
-              <button onClick={() => logout()} title="Logout" className="text-studio-400 hover:text-gold-300 ml-1">
-                <LogOut className="w-3 h-3" />
-              </button>
-            </div>
-          ) : (
-            <button
-              onClick={() => setAuthModalOpen(true)}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-gold-500 text-charcoal-950 shadow"
-            >
-              <LogIn className="w-3 h-3" />
-              <span>Login</span>
-            </button>
-          )}
-
-          <div className="flex items-center gap-1 px-2 py-1 rounded-full text-[10px] font-medium border border-studio-800 bg-studio-950/80">
-            <span className={`w-1.5 h-1.5 rounded-full ${wsConnected ? 'bg-brand-emerald animate-pulse' : 'bg-brand-amber'}`}></span>
-          </div>
-        </div>
-      </div>
-
-      {/* Desktop Sidebar Navigation */}
-      <Sidebar
-        currentTab={currentTab}
-        setCurrentTab={setCurrentTab}
-        queueCount={queue.length}
-        freeSpaceGb={systemStatus?.free_disk_space_gb}
-        user={user}
-        storage={storage}
-        onOpenAuthModal={() => setAuthModalOpen(true)}
-      />
-
-      {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden relative">
-        <div className="hidden md:block">
-          <Header
-            title={headerInfo.title}
-            description={headerInfo.description}
-            systemStatus={systemStatus}
-            wsConnected={wsConnected}
-            user={user}
-            storage={storage}
-            onOpenFolder={handleOpenFolder}
-            onOpenAuthModal={() => setAuthModalOpen(true)}
-            onLogout={logout}
+        <div className="relative z-10 flex min-h-screen flex-col">
+          <Navbar
+            activeSection={activeSection}
+            onNavigate={navigateTo}
+            themePreference={settings.themePreference}
+            resolvedTheme={resolvedTheme}
+            onThemeChange={handleThemeChange}
+            reduceMotion={effectiveReduceMotion}
           />
+
+          <AnimatePresence initial={false}>
+            {!effectiveReduceMotion && navCount > 0 && (
+              <motion.div
+                key={`flow-${activeSection}-${navCount}`}
+                aria-hidden="true"
+                className="savo-page-flow-wave pointer-events-none fixed inset-0 z-30"
+                initial={{ x: transitionDir > 0 ? '-100%' : '100%', opacity: 0 }}
+                animate={{
+                  x: transitionDir > 0 ? '100%' : '-100%',
+                  opacity: [0, 0.82, 0],
+                }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.52, ease: PAGE_FLOW_EASE }}
+              />
+            )}
+          </AnimatePresence>
+
+          <main className="relative flex-1 overflow-x-clip">
+            <AnimatePresence
+              mode="popLayout"
+              initial={false}
+              custom={{ dir: transitionDir, reduced: effectiveReduceMotion }}
+            >
+              <motion.div
+                key={activeSection}
+                custom={{ dir: transitionDir, reduced: effectiveReduceMotion }}
+                variants={pageFlowVariants}
+                initial="enter"
+                animate="center"
+                exit="exit"
+                style={{ transformOrigin: '50% 0%' }}
+                className="w-full will-change-[opacity,transform,filter]"
+              >
+                {activeSection === 'home' && (
+                  <HomeSection
+                    urlInput={urlInput}
+                    onUrlChange={(val) => {
+                      setUrlInput(val);
+                      if (errorMsg) setErrorMsg(null);
+                    }}
+                    urlInputRef={urlInputRef}
+                    activeVideo={activeVideo}
+                    isAnalyzing={isAnalyzing}
+                    errorMsg={errorMsg}
+                    onAnalyze={handleAnalyze}
+                    onClear={handleClear}
+                    onStartDownload={handleStartDownload}
+                    downloadState={downloadState}
+                    settings={settings}
+                    resolvedTheme={resolvedTheme}
+                    effectiveReduceMotion={effectiveReduceMotion}
+                    onOpenAnalyzer={() => navigateTo('analyzer')}
+                    onOpenCutter={() => navigateTo('cutter')}
+                  />
+                )}
+
+                {activeSection === 'analyzer' && (
+                  <AnalyzerSection
+                    activeVideo={activeVideo}
+                    reduceMotion={effectiveReduceMotion}
+                    onSelectVideo={(video) => {
+                      setActiveVideo(video);
+                      setUrlInput(video.url);
+                    }}
+                    onSendToCutter={() => navigateTo('cutter')}
+                    onSendToHome={() => navigateTo('home')}
+                  />
+                )}
+
+                {activeSection === 'cutter' && (
+                  <ClipCutterSection
+                    activeVideo={activeVideo}
+                    reduceMotion={effectiveReduceMotion}
+                    historyVersion={history.length}
+                    onExportClip={handleExportClip}
+                    onActualDurationDetected={(videoId, actualDurationSec) => {
+                      setActiveVideo((prev) =>
+                        prev && prev.id === videoId && Math.abs(prev.durationSec - actualDurationSec) > 1
+                          ? { ...prev, durationSec: actualDurationSec }
+                          : prev,
+                      );
+                    }}
+                  />
+                )}
+
+                {activeSection === 'history' && (
+                  <HistorySection
+                    records={history}
+                    driveUploadsByDownloadId={driveUploadsByDownloadId}
+                    reduceMotion={effectiveReduceMotion}
+                    onReopen={handleReopenFromHistory}
+                    onDelete={handleDeleteHistory}
+                    onCopyLink={handleCopyLink}
+                    onUploadToDrive={handleUploadHistoryItem}
+                    onGoHome={() => navigateTo('home')}
+                  />
+                )}
+
+                {activeSection === 'drive' && (
+                  <DriveSection
+                    items={driveItems}
+                    driveStatus={backend.driveStatus}
+                    driveUploads={backend.driveUploads}
+                    reduceMotion={effectiveReduceMotion}
+                    pendingSyncCount={pendingSyncCount}
+                    autoSync={settings.autoSyncDrive}
+                    selectedFolder={selectedDriveFolder}
+                    onChangeSelectedFolder={setSelectedDriveFolder}
+                    onToggleAutoSync={() =>
+                      handleUpdateSettings({ autoSyncDrive: !settings.autoSyncDrive })
+                    }
+                    onSyncPending={handleSyncPending}
+                    onConnectDrive={handleConnectDrive}
+                    onDisconnectDrive={handleDisconnectDrive}
+                    onRetryUpload={handleRetryDriveUpload}
+                    isSyncing={isSyncingDrive}
+                  />
+                )}
+
+                {activeSection === 'settings' && (
+                  <SettingsSection
+                    settings={settings}
+                    resolvedTheme={resolvedTheme}
+                    systemReduceMotion={systemReduceMotion}
+                    effectiveReduceMotion={effectiveReduceMotion}
+                    onUpdate={handleUpdateSettings}
+                    onClearHistory={handleClearHistory}
+                    historyCount={history.length}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </main>
+
+          <footer
+            className="mx-auto flex w-full max-w-[1440px] flex-col items-start justify-between gap-2 px-4 py-5 text-xs sm:flex-row sm:items-center sm:px-8 lg:px-12"
+            style={{
+              borderTop: '1px solid var(--savo-divider)',
+              color: 'var(--savo-ink-muted)',
+            }}
+          >
+            <span>SAVO Prototype</span>
+            <span>Simulated media preview</span>
+          </footer>
         </div>
 
-        <main className="flex-1 overflow-y-auto p-4 md:p-8 pb-24 md:pb-8">
-          {currentTab === 'analyzer' && (
-            <UrlAnalyzer
-              onDownloadStarted={() => {
-                refreshAll();
-                refreshUser();
-                setCurrentTab('queue');
-              }}
-            />
+        <AnimatePresence>
+          {toast && (
+            <motion.div
+              role="status"
+              aria-live="polite"
+              initial={effectiveReduceMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
+              animate={effectiveReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+              exit={effectiveReduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+              transition={{ duration: effectiveReduceMotion ? 0.08 : 0.2 }}
+              className="savo-panel-soft savo-lg-track fixed bottom-6 right-6 z-50 rounded-2xl px-4 py-2.5 text-xs font-medium"
+              style={{ color: 'var(--savo-ink)' }}
+            >
+              {toast}
+            </motion.div>
           )}
-
-          <div className={currentTab === 'cutter' ? 'block' : 'hidden'}>
-            <ClipCutterView
-              isActive={currentTab === 'cutter'}
-              queue={queue}
-              history={history}
-              onClipCreated={() => {
-                refreshAll();
-                refreshUser();
-              }}
-              onNavigateToQueue={() => setCurrentTab('queue')}
-              onNavigateToHistory={() => setCurrentTab('history')}
-              onRequireAuth={() => setAuthModalOpen(true)}
-            />
-          </div>
-
-          {currentTab === 'queue' && (
-            <DownloadQueue
-              queue={queue}
-              onRefresh={refreshAll}
-              onNavigateToAnalyzer={() => setCurrentTab('analyzer')}
-            />
-          )}
-
-          {currentTab === 'history' && (
-            <DownloadHistory
-              history={history}
-              gdriveUploads={gdriveUploads}
-              storage={storage}
-              onRefresh={() => {
-                refreshAll();
-                refreshUser();
-              }}
-            />
-          )}
-
-          {currentTab === 'settings' && (
-            <SettingsView />
-          )}
-        </main>
-
-        {/* Mobile Bottom Navigation Bar */}
-        <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-studio-900/95 backdrop-blur-md border-t border-studio-800 flex items-center justify-around py-2 px-1 shadow-2xl">
-          <button
-            onClick={() => setCurrentTab('analyzer')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-lg text-xs font-medium transition-colors ${
-              currentTab === 'analyzer' ? 'text-gold-400' : 'text-studio-400 hover:text-studio-200'
-            }`}
-          >
-            <PlaySquare className="w-5 h-5" />
-            <span className="text-[10px]">Analyze</span>
-          </button>
-
-          <button
-            onClick={() => setCurrentTab('cutter')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-lg text-xs font-medium transition-colors ${
-              currentTab === 'cutter' ? 'text-gold-400' : 'text-studio-400 hover:text-studio-200'
-            }`}
-          >
-            <Scissors className="w-5 h-5" />
-            <span className="text-[10px]">Clip Cutter</span>
-          </button>
-
-          <button
-            onClick={() => setCurrentTab('queue')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-lg text-xs font-medium transition-colors relative ${
-              currentTab === 'queue' ? 'text-gold-400' : 'text-studio-400 hover:text-studio-200'
-            }`}
-          >
-            <Download className="w-5 h-5" />
-            <span className="text-[10px]">Queue</span>
-            {queue.length > 0 && (
-              <span className="absolute top-0 right-2 w-4 h-4 rounded-full bg-gold-500 text-charcoal-950 font-bold text-[9px] flex items-center justify-center">
-                {queue.length}
-              </span>
-            )}
-          </button>
-
-          <button
-            onClick={() => setCurrentTab('history')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-lg text-xs font-medium transition-colors ${
-              currentTab === 'history' ? 'text-gold-400' : 'text-studio-400 hover:text-studio-200'
-            }`}
-          >
-            <History className="w-5 h-5" />
-            <span className="text-[10px]">Library</span>
-          </button>
-
-          <button
-            onClick={() => setCurrentTab('settings')}
-            className={`flex flex-col items-center gap-1 py-1 px-3 rounded-lg text-xs font-medium transition-colors ${
-              currentTab === 'settings' ? 'text-gold-400' : 'text-studio-400 hover:text-studio-200'
-            }`}
-          >
-            <Settings className="w-5 h-5" />
-            <span className="text-[10px]">Settings</span>
-          </button>
-        </nav>
+        </AnimatePresence>
       </div>
-
-      {/* Authentication Modal */}
-      <AuthModal
-        isOpen={authModalOpen}
-        onClose={() => setAuthModalOpen(false)}
-        onSuccess={() => {
-          setAuthModalOpen(false);
-          refreshAll();
-          refreshUser();
-        }}
-        loginFn={login}
-        registerFn={register}
-      />
-    </div>
+    </MotionConfig>
   );
-};
-
-export default App;
+}
