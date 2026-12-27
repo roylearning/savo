@@ -505,6 +505,8 @@ function parseClipRangeFromTitle(title?: string | null): { startSec: number; end
   return { startSec: toSec(match[1]), endSec: toSec(match[2]) };
 }
 
+const FALLBACK_THUMB = `${(import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/savo/'}src/assets/images/hero_default_cinema_1798267098901.jpg`;
+
 export function mapBackendMetadataToVideo(meta: BackendVideoMetadata): VideoMetadata {
   const parsed = parseMediaUrl(meta.url);
   const resSet = new Set<VideoResolution>();
@@ -542,7 +544,7 @@ export function mapBackendMetadataToVideo(meta: BackendVideoMetadata): VideoMeta
     durationSec: typeof meta.duration === 'number' && meta.duration > 0 ? meta.duration : 0,
     publishedAt: formatUploadDate(meta.upload_date),
     viewsLabel: formatViewsCount(meta.view_count),
-    thumbnail: meta.thumbnail || '/assets/aistudio/hero-backdrop.jpg',
+    thumbnail: meta.thumbnail || FALLBACK_THUMB,
     backdropAccent: 'rgba(56, 189, 248, 0.14)',
     description: meta.description || '',
     fps: maxFps,
@@ -603,7 +605,7 @@ export function mapBackendDownloadToRecord(
     url: item.url,
     title: item.title || item.url,
     platformName: parsed.platformName,
-    thumbnail: item.thumbnail || '/assets/aistudio/hero-backdrop.jpg',
+    thumbnail: item.thumbnail || FALLBACK_THUMB,
     mode,
     qualityLabel,
     format,

@@ -5,8 +5,11 @@ import type {
   VideoMetadata,
 } from '../types/savo';
 
+const ASSET_BASE =
+  (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? '/savo/';
+
 export const DEFAULT_HERO_BACKDROP =
-  '/src/assets/images/hero_default_cinema_1798267098901.jpg';
+  `${ASSET_BASE}src/assets/images/hero_default_cinema_1798267098901.jpg`;
 
 export const MOCK_VIDEO_CATALOG: VideoMetadata[] = [
   {
@@ -19,7 +22,7 @@ export const MOCK_VIDEO_CATALOG: VideoMetadata[] = [
     durationSec: 274,
     publishedAt: 'Nov 2026',
     viewsLabel: '1.8M views',
-    thumbnail: '/src/assets/images/thumb_tokyo_expressway_1798267097495.jpg',
+    thumbnail: `${ASSET_BASE}src/assets/images/thumb_tokyo_expressway_1798267097495.jpg`,
     backdropAccent: 'rgba(56, 189, 248, 0.16)',
     description:
       'Anamorphic helicopter study over rain-soaked elevated expressways captured on dual-native ISO 65mm glass.',
@@ -56,7 +59,7 @@ export const MOCK_VIDEO_CATALOG: VideoMetadata[] = [
     durationSec: 512,
     publishedAt: 'Oct 2026',
     viewsLabel: '642K views',
-    thumbnail: '/src/assets/images/thumb_iceland_glacier_1798267099956.jpg',
+    thumbnail: `${ASSET_BASE}src/assets/images/thumb_iceland_glacier_1798267099956.jpg`,
     backdropAccent: 'rgba(125, 211, 252, 0.14)',
     description:
       'Long-lens aerial study tracking meltwater mist and basalt fissures across southern Iceland during polar twilight.',
@@ -92,7 +95,7 @@ export const MOCK_VIDEO_CATALOG: VideoMetadata[] = [
     durationSec: 408,
     publishedAt: 'Dec 2026',
     viewsLabel: '418K views',
-    thumbnail: '/src/assets/images/thumb_analog_studio_1798267101095.jpg',
+    thumbnail: `${ASSET_BASE}src/assets/images/thumb_analog_studio_1798267101095.jpg`,
     backdropAccent: 'rgba(245, 158, 11, 0.12)',
     description:
       'Signal-path walkthrough across custom discrete titanium EQs, tape saturation stages, and lossless spatial stems.',
@@ -128,7 +131,7 @@ export const MOCK_VIDEO_CATALOG: VideoMetadata[] = [
     durationSec: 196,
     publishedAt: 'Sep 2026',
     viewsLabel: '295K views',
-    thumbnail: '/src/assets/images/thumb_concrete_atrium_1798267100828.jpg',
+    thumbnail: `${ASSET_BASE}src/assets/images/thumb_concrete_atrium_1798267100828.jpg`,
     backdropAccent: 'rgba(148, 163, 184, 0.16)',
     description:
       'Architectural study of cast-in-place board-formed concrete galleries illuminated by single zenith apertures.',
@@ -163,7 +166,7 @@ export const MOCK_VIDEO_CATALOG: VideoMetadata[] = [
     durationSec: 142,
     publishedAt: 'Dec 2026',
     viewsLabel: '2.4M views',
-    thumbnail: '/src/assets/images/thumb_ocean_rays_1798267099683.jpg',
+    thumbnail: `${ASSET_BASE}src/assets/images/thumb_ocean_rays_1798267099683.jpg`,
     backdropAccent: 'rgba(6, 182, 212, 0.18)',
     description:
       'Freedive cinema sequence capturing sun shafts and suspended marine snow descending into dark indigo water.',
