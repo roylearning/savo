@@ -97,6 +97,12 @@ async def create_download(
     if req.download_mode not in valid_modes:
         raise HTTPException(status_code=400, detail=f"Invalid download mode: {req.download_mode}")
 
+    stored_fmt = req.audio_format or "mp3"
+    if req.download_mode == "original" and req.video_format:
+        vf = req.video_format.lower().strip()
+        if vf in {"mp4", "mkv", "webm"}:
+            stored_fmt = vf
+
     item = DownloadRepository.create(
         url=req.url.strip(),
         title=req.title,
@@ -105,7 +111,7 @@ async def create_download(
         thumbnail=req.thumbnail,
         selected_quality=req.selected_quality,
         download_mode=req.download_mode,
-        audio_format=req.audio_format or "mp3",
+        audio_format=stored_fmt,
         user_id=user_id
     )
     # Broadcast new download queued event

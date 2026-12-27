@@ -18,7 +18,8 @@ from .queue_manager import queue_manager
 from .routers import analyze, downloads, history, settings, system, auth, admin, clips, google_drive
 from .security import SAVO_MAX_BODY_BYTES, is_auth_enabled, verify_api_key
 
-FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
+_env_frontend_dist = os.environ.get("SAVO_FRONTEND_DIST", "").strip()
+FRONTEND_DIST = Path(_env_frontend_dist).resolve() if _env_frontend_dist else Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 
 
 @asynccontextmanager
@@ -46,6 +47,8 @@ default_origins = [
     "http://localhost:8000",
     "http://127.0.0.1:5173",
     "http://localhost:5173",
+    "http://127.0.0.1:3000",
+    "http://localhost:3000",
     "https://roylearning.github.io",
 ]
 env_origins = os.environ.get("CORS_ORIGINS", "")

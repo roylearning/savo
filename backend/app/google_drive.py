@@ -56,7 +56,7 @@ GDRIVE_CHUNK_ALIGN_BYTES = 256 * 1024  # 256 KiB required Google Drive resumable
 MIN_UPLOAD_CHUNK_MB = 1
 MAX_UPLOAD_CHUNK_MB = 64
 UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024  # Default 16 MB chunk when explicit config isn't adaptive
-UPLOAD_STREAM_SLICE_BYTES = 256 * 1024  # 256 KiB slices matching Drive's 256 KiB resumable upload granule
+UPLOAD_STREAM_SLICE_BYTES = 1024 * 1024  # 1 MiB slices (4x 256 KiB granule) for lower CPU/syscall overhead
 SLOW_SPEED_THRESHOLD_BPS = 1.0 * 1024 * 1024  # < 1.0 MB/s classified as slow-but-active
 STALL_INACTIVITY_SEC = 20.0  # 0 bytes advancing during active socket send for >=20s -> stalled
 STALL_ABORT_SEC = 60.0  # 0 bytes advancing during active socket send for >=60s -> close socket & auto-resume from Drive offset
@@ -562,6 +562,8 @@ class GoogleDriveService:
         self._active_tasks: Dict[str, asyncio.Task] = {}
         self._cancel_flags: Dict[str, threading.Event] = {}
         self._upload_metrics: Dict[str, Dict[str, Any]] = {}
+        self._quota_cache: Dict[str, Tuple[float, Dict[str, Optional[int]]]] = {}
+        self._ensure_folder_cache: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Any]]] = {}
         self._broadcast_fn = None
 
     def enrich_upload_record(self, rec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -866,14 +868,38 @@ class GoogleDriveService:
                 "last_folder_name": "My Drive",
             }
 
+        storage_quota: Optional[Dict[str, Optional[int]]] = None
+        needs_reconnect = False
+        cached_q = self._quota_cache.get(user_id)
+        now_ts = time.time()
+        if cached_q and (now_ts - cached_q[0]) < 120.0:
+            storage_quota = cached_q[1]
+        else:
+            try:
+                drive, _ = self._build_drive_client(user_id)
+                about = drive.about().get(fields="storageQuota").execute()
+                q = about.get("storageQuota") or {}
+                storage_quota = {
+                    "limit_bytes": int(q["limit"]) if q.get("limit") is not None else None,
+                    "usage_bytes": int(q["usage"]) if q.get("usage") is not None else None,
+                }
+                self._quota_cache[user_id] = (now_ts, storage_quota)
+            except GoogleDriveAuthError:
+                needs_reconnect = True
+                storage_quota = None
+            except Exception:
+                storage_quota = cached_q[1] if cached_q else None
+
         return {
             **base_info,
             "connected": True,
+            "needs_reconnect": needs_reconnect,
             "google_email": acct.get("google_email"),
             "google_name": acct.get("google_name"),
             "last_folder_id": acct.get("last_folder_id") or "root",
             "last_folder_name": acct.get("last_folder_name") or "My Drive",
             "connected_at": acct.get("connected_at"),
+            "storage_quota": storage_quota,
         }
 
     # ------------------------------------------------------------------
@@ -1002,6 +1028,7 @@ class GoogleDriveService:
             last_folder_id=last_fid,
             last_folder_name=last_fname,
         )
+        self._quota_cache.pop(pending["user_id"], None)
         return {
             "user_id": pending["user_id"],
             "google_email": google_email,
@@ -1009,6 +1036,9 @@ class GoogleDriveService:
         }
 
     async def disconnect(self, user_id: str) -> bool:
+        self._quota_cache.pop(user_id, None)
+        for k in [key for key in self._ensure_folder_cache if key[0] == user_id]:
+            self._ensure_folder_cache.pop(k, None)
         acct = GoogleDriveRepository.get_account(user_id)
         if not acct:
             return False
@@ -1039,8 +1069,10 @@ class GoogleDriveService:
             seen.add(cur)
             try:
                 meta = drive_svc.files().get(fileId=cur, fields="id,name,parents", supportsAllDrives=True).execute()
-                trail.append({"id": meta["id"], "name": meta.get("name") or "Folder"})
                 parents = meta.get("parents") or []
+                if not parents and (meta.get("name") or "").strip().lower() == "my drive":
+                    break
+                trail.append({"id": meta["id"], "name": meta.get("name") or "Folder"})
                 cur = parents[0] if parents else "root"
             except Exception:
                 break
@@ -1124,6 +1156,56 @@ class GoogleDriveService:
                 "name": created.get("name") or clean_name,
                 "parents": created.get("parents") or [target_parent],
             }
+        except Exception as e:
+            if isinstance(e, (GoogleDriveAuthError, GoogleDriveConfigError)):
+                raise
+            raise RuntimeError(_translate_google_error(e))
+
+    def ensure_folder(self, user_id: str, name: str, parent_id: str = "root") -> Dict[str, Any]:
+        """Find an existing non-trashed folder by exact name under parent_id, or create it once."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Folder name cannot be empty.")
+        if len(clean_name) > 120:
+            raise ValueError("Folder name is too long (max 120 characters).")
+
+        target_parent = (parent_id or "root").strip()
+        cache_key = (user_id, target_parent, clean_name.lower())
+        cached = self._ensure_folder_cache.get(cache_key)
+        if cached and (time.time() - cached[0]) < 120.0:
+            return {**cached[1], "created": False}
+
+        drive_svc, _ = self._build_drive_client(user_id)
+        try:
+            safe_name = _escape_drive_query_literal(clean_name)
+            safe_pid = _escape_drive_query_literal(target_parent)
+            q = (
+                f"mimeType = 'application/vnd.google-apps.folder' "
+                f"and trashed = false "
+                f"and name = '{safe_name}' "
+                f"and '{safe_pid}' in parents"
+            )
+            res = drive_svc.files().list(
+                q=q,
+                spaces="drive",
+                fields="files(id, name, parents)",
+                pageSize=5,
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+            ).execute()
+            existing = res.get("files") or []
+            if existing:
+                f = existing[0]
+                info = {
+                    "id": f["id"],
+                    "name": f.get("name") or clean_name,
+                    "parents": f.get("parents") or [target_parent],
+                }
+                self._ensure_folder_cache[cache_key] = (time.time(), info)
+                return {**info, "created": False}
+            created = self.create_folder(user_id, name=clean_name, parent_id=target_parent)
+            self._ensure_folder_cache[cache_key] = (time.time(), created)
+            return {**created, "created": True}
         except Exception as e:
             if isinstance(e, (GoogleDriveAuthError, GoogleDriveConfigError)):
                 raise
@@ -1456,7 +1538,8 @@ class GoogleDriveService:
 
         def _new_client() -> httpx.Client:
             return httpx.Client(
-                timeout=httpx.Timeout(connect=20.0, read=120.0, write=60.0, pool=20.0),
+                timeout=httpx.Timeout(connect=20.0, read=120.0, write=120.0, pool=20.0),
+                limits=httpx.Limits(max_keepalive_connections=5, max_connections=10, keepalive_expiry=60.0),
                 follow_redirects=False,
             )
 
@@ -1664,9 +1747,9 @@ class GoogleDriveService:
                     if not is_transient or resume_attempts > max_resume_attempts:
                         raise
 
-                    # Drop potentially stalled TCP connection before probing committed byte offset
+                    # Drop potentially stalled TCP connection and apply exponential backoff before probing offset
                     _close_client()
-                    time.sleep(min(4.0, 0.75 * resume_attempts))
+                    time.sleep(min(16.0, 1.0 * (2 ** max(0, resume_attempts - 1))))
                     try:
                         probe = _get_client().put(
                             session_uri,

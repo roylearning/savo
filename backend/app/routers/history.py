@@ -27,6 +27,22 @@ def get_history(
     return DownloadRepository.get_history(user_id=user_id, limit=limit, offset=offset, category=category)
 
 
+@router.delete("")
+def clear_history(
+    user: Dict[str, Any] = Depends(require_current_user)
+):
+    """
+    Clears completed/failed/cancelled history records owned by the authenticated user.
+    Preserves files on disk and leaves active/queued downloads untouched.
+    """
+    user_filter = None if user.get("role") == "admin" and user.get("id") == "admin_master" else user["id"]
+    deleted_count = DownloadRepository.clear_history(user_id=user_filter)
+    return {
+        "success": True,
+        "deleted_count": deleted_count
+    }
+
+
 @router.delete("/{download_id}")
 def delete_history_item(
     download_id: str,

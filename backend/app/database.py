@@ -539,6 +539,22 @@ class DownloadRepository:
             conn.commit()
             return cursor.rowcount > 0
 
+    @staticmethod
+    def clear_history(user_id: Optional[str] = None) -> int:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            if user_id:
+                cursor.execute(
+                    "DELETE FROM downloads WHERE user_id = ? AND status IN ('completed', 'failed', 'cancelled')",
+                    (user_id,)
+                )
+            else:
+                cursor.execute(
+                    "DELETE FROM downloads WHERE status IN ('completed', 'failed', 'cancelled')"
+                )
+            conn.commit()
+            return cursor.rowcount
+
 
 class UserRepository:
     """Repository for user account persistence."""

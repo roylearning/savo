@@ -731,6 +731,70 @@ class EngineService:
         elif is_live:
             duration_string = "LIVE"
 
+        # Extract enriched metadata for Analyzer views without breaking existing fields
+        best_v = max(
+            (f for f in raw_formats if f.get("vcodec") and f.get("vcodec") != "none"),
+            key=lambda f: ((f.get("height") or 0), (f.get("tbr") or f.get("vbr") or 0)),
+            default=None
+        )
+        best_a = max(
+            (f for f in raw_formats if f.get("acodec") and f.get("acodec") != "none"),
+            key=lambda f: (f.get("abr") or f.get("tbr") or 0),
+            default=None
+        )
+        v_codec = best_v.get("vcodec") if best_v else info.get("vcodec")
+        a_codec = best_a.get("acodec") if best_a else info.get("acodec")
+        a_ch_raw = best_a.get("audio_channels") if best_a else info.get("audio_channels")
+        audio_channels = None
+        if a_ch_raw == 1:
+            audio_channels = "Mono"
+        elif a_ch_raw == 2:
+            audio_channels = "Stereo"
+        elif a_ch_raw:
+            audio_channels = f"{a_ch_raw} ch"
+
+        dyn_range = (best_v.get("dynamic_range") if best_v else None) or info.get("dynamic_range")
+        color_space = dyn_range if dyn_range and dyn_range != "SDR" else (
+            "SDR (Rec.709)" if dyn_range == "SDR" else None
+        )
+        w_val = best_v.get("width") if best_v else info.get("width")
+        h_val = best_v.get("height") if best_v else info.get("height")
+        aspect_ratio = None
+        if w_val and h_val:
+            import math
+            g = math.gcd(int(w_val), int(h_val))
+            aspect_ratio = f"{int(w_val) // g}:{int(h_val) // g}"
+
+        subs_dict = info.get("subtitles") or {}
+        subtitles = sorted([str(k).upper() for k in subs_dict.keys() if k and k != "live_chat"])[:12]
+
+        v_bitrates_kbps = [
+            float(f.get("tbr") or f.get("vbr") or 0)
+            for f in raw_formats
+            if f.get("vcodec") and f.get("vcodec") != "none" and (f.get("tbr") or f.get("vbr"))
+        ]
+        avg_bitrate_mbps = None
+        peak_bitrate_mbps = None
+        bitrate_curve = None
+        if best_v and (best_v.get("tbr") or best_v.get("vbr")):
+            avg_kbps = float(best_v.get("tbr") or best_v.get("vbr"))
+            avg_bitrate_mbps = round(avg_kbps / 1000.0, 2)
+            peak_kbps = max(v_bitrates_kbps) if v_bitrates_kbps else avg_kbps
+            peak_bitrate_mbps = round(peak_kbps / 1000.0, 2)
+            bitrate_curve = [
+                {
+                    "label": f"{f.get('height')}p" if f.get("height") else (f.get("format_id") or "stream"),
+                    "bitrateMbps": round(float(f.get("tbr") or f.get("vbr")) / 1000.0, 2),
+                }
+                for f in sorted(
+                    (f for f in raw_formats if f.get("vcodec") and f.get("vcodec") != "none" and (f.get("tbr") or f.get("vbr"))),
+                    key=lambda x: (x.get("height") or 0)
+                )[-8:]
+            ]
+
+        raw_desc = info.get("description")
+        description = raw_desc.strip()[:600] if isinstance(raw_desc, str) and raw_desc.strip() else None
+
         return VideoMetadataResponse(
             id=info.get("id", ""),
             url=url,
@@ -746,7 +810,17 @@ class EngineService:
             view_count=info.get("view_count"),
             upload_date=info.get("upload_date"),
             available_resolutions=resolutions,
-            raw_formats_count=len(raw_formats)
+            raw_formats_count=len(raw_formats),
+            codec=v_codec if v_codec and v_codec != "none" else None,
+            audio_codec=a_codec if a_codec and a_codec != "none" else None,
+            audio_channels=audio_channels,
+            color_space=color_space,
+            aspect_ratio=aspect_ratio,
+            subtitles=subtitles,
+            description=description,
+            avg_bitrate_mbps=avg_bitrate_mbps,
+            peak_bitrate_mbps=peak_bitrate_mbps,
+            bitrate_curve=bitrate_curve,
         )
 
     async def execute_download(
@@ -757,7 +831,8 @@ class EngineService:
         download_mode: str,
         audio_format: str,
         on_progress: Callable[[float, str, str, str, str], None],
-        on_stage: Callable[[str, str], None]
+        on_stage: Callable[[str, str], None],
+        video_format: str = "mp4"
     ) -> Tuple[str, int]:
         """
         Asynchronously executes yt-dlp with real-time pipe reading, yielding
@@ -796,13 +871,10 @@ class EngineService:
         if ffmpeg_bin:
             args.extend(["--ffmpeg-location", ffmpeg_bin])
 
-        if os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE"):
-            args.extend(["--compat-options", "no-certifi"])
-
         on_stage("preparing", "Initializing download parameters and streams...")
 
         if download_mode == "audio" or selected_quality == "audio":
-            fmt = audio_format.lower() if audio_format in ["mp3", "m4a", "wav"] else "mp3"
+            fmt = audio_format.lower() if audio_format.lower() in ["mp3", "m4a", "wav", "flac"] else "mp3"
             args.extend([
                 "-x",
                 "--audio-format", fmt,
@@ -835,11 +907,14 @@ class EngineService:
                 except ValueError:
                     format_selector = "bestvideo+bestaudio/best"
 
+            v_fmt = (video_format or "mp4").lower().strip()
+            if v_fmt not in {"mp4", "mkv", "webm"}:
+                v_fmt = "mp4"
             args.extend([
                 "-f", format_selector,
-                "--merge-output-format", "mp4"
+                "--merge-output-format", v_fmt
             ])
-            on_stage("downloading_video", f"Downloading best available streams for {selected_quality} quality...")
+            on_stage("downloading_video", f"Downloading best available streams for {selected_quality} quality ({v_fmt.upper()})...")
 
         args.append(url)
 
@@ -855,11 +930,11 @@ class EngineService:
         merge_re = re.compile(r"\[Merger\]\s+Merging formats into\s+(.+)")
         convert_re = re.compile(r"\[(?:VideoConvertor|ExtractAudio)\]")
 
-        # Check Node.js runtime
-        node_bin = detect_node_path()
-        if node_bin:
-            args.extend(["--js-runtimes", f"node:{node_bin}"])
+        # Append configured Node.js runtime, EJS solver, and SSL CA compatibility
+        self._append_ytdlp_runtime_flags(args)
 
+        proc_env = os.environ.copy()
+        proc_env["PYTHONIOENCODING"] = "utf-8"
         proc = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
@@ -868,6 +943,7 @@ class EngineService:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=proc_env,
             creationflags=get_subprocess_creationflags()
         )
         job = WinJobObject()
@@ -965,13 +1041,18 @@ class EngineService:
                     await asyncio.sleep(0.04)
 
         finally:
+            t_out.join(timeout=1.5)
+            t_err.join(timeout=1.5)
             active_job = self._active_jobs.pop(download_id, None)
             if active_job:
                 active_job.close()
             self._active_processes.pop(download_id, None)
 
         if proc.returncode != 0:
-            err_msg = "".join(stderr_lines).strip() or "Download process terminated with error."
+            raw_err = "".join(stderr_lines).strip()
+            # Prefer the last ERROR line for concise, actionable feedback
+            err_lines_only = [ln.strip() for ln in raw_err.splitlines() if ln.strip().startswith("ERROR:")]
+            err_msg = err_lines_only[-1] if err_lines_only else (raw_err[-500:] or "Download process terminated with error.")
             raise RuntimeError(err_msg)
 
         on_stage("saving", "Verifying output file integrity and finalizing metadata...")
@@ -1244,9 +1325,10 @@ class EngineService:
         is_universal = (export_mode.lower().strip() == "universal") and not is_audio_only
         if is_audio_only:
             raw_af = (output_format or "mp3").lower().strip()
-            ext = raw_af if raw_af in {"mp3", "m4a", "wav"} else "mp3"
+            ext = raw_af if raw_af in {"mp3", "m4a", "wav", "flac"} else "mp3"
         else:
-            ext = "webm" if output_format.lower() == "webm" and not is_universal else "mp4"
+            raw_vf = (output_format or "mp4").lower().strip()
+            ext = raw_vf if raw_vf in {"webm", "mkv"} and not is_universal else "mp4"
 
         clean_start = start_time.strip().lstrip("*")
         clean_end = end_time.strip().lstrip("*")
@@ -1328,6 +1410,8 @@ class EngineService:
                     return ["-c:a", "libmp3lame", "-q:a", "0", "-ar", "44100", "-af", "aresample=async=1:first_pts=0"]
                 if target_fmt == "wav":
                     return ["-c:a", "pcm_s16le", "-ar", "48000", "-af", "aresample=async=1:first_pts=0"]
+                if target_fmt == "flac":
+                    return ["-c:a", "flac", "-ar", "48000", "-af", "aresample=async=1:first_pts=0"]
                 # M4A / AAC
                 if allow_copy and (src_acodec or "").lower() == "aac":
                     return ["-c:a", "copy", "-movflags", "+faststart"]
@@ -1699,10 +1783,8 @@ class EngineService:
         if cut_mode == "stream_copy":
             if on_stage:
                 on_stage("cutting", "Extracting stream segment using pure stream-copy (zero re-encoding)...")
-            if ext == "webm":
-                args.extend(["--merge-output-format", "webm"])
-            else:
-                args.extend(["--merge-output-format", "mp4"])
+            merge_fmt = ext if ext in {"webm", "mkv"} else "mp4"
+            args.extend(["--merge-output-format", merge_fmt])
         else:
             if on_stage:
                 on_stage("cutting", "Extracting frame-accurate section with keyframe boundary correction...")
@@ -1711,10 +1793,8 @@ class EngineService:
             # or in high-resolution original mode to prevent remote audio connection timeouts and CPU starvation.
             if not is_universal and cut_mode == "frame_accurate" and selected_quality not in ["best", "2160", "1440"]:
                 args.append("--force-keyframes-at-cuts")
-            if ext == "webm":
-                args.extend(["--merge-output-format", "webm"])
-            else:
-                args.extend(["--merge-output-format", "mp4"])
+            merge_fmt = ext if ext in {"webm", "mkv"} else "mp4"
+            args.extend(["--merge-output-format", merge_fmt])
 
         # Limit threads for downloader ffmpeg and enable automatic network reconnection to prevent stalls
         optimal_threads = get_optimal_ffmpeg_threads()

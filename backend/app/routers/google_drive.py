@@ -191,6 +191,22 @@ def create_google_drive_folder(
         raise HTTPException(status_code=502, detail=str(e))
 
 
+@router.post("/folders/ensure")
+def ensure_google_drive_folder(
+    req: CreateDriveFolderRequest,
+    user: Dict[str, Any] = Depends(require_current_user),
+):
+    """Finds an existing folder by exact name under parent_id, or creates it without duplicates."""
+    try:
+        return google_drive_service.ensure_folder(user["id"], name=req.name, parent_id=req.parent_id)
+    except GoogleDriveAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
 @router.get("/check-duplicate")
 def check_google_drive_duplicate(
     download_id: str = Query(...),

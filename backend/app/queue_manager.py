@@ -177,9 +177,9 @@ class QueueManager:
                 cut_mode = "stream_copy" if mode == "clip_stream_copy" else "frame_accurate"
                 export_mode = "original"
                 if media_type == "audio":
-                    out_fmt = audio_fmt if audio_fmt in ["mp3", "m4a", "wav"] else "mp3"
+                    out_fmt = audio_fmt if audio_fmt in ["mp3", "m4a", "wav", "flac"] else "mp3"
                 else:
-                    out_fmt = audio_fmt if audio_fmt in ["mp4", "webm"] else "mp4"
+                    out_fmt = audio_fmt if audio_fmt in ["mp4", "webm", "mkv"] else "mp4"
                 # Parse start/end from title or logs
                 clip_start = "00:00:00"
                 clip_end = "00:00:30"
@@ -229,6 +229,7 @@ class QueueManager:
                     on_stage=on_stage
                 )
             else:
+                video_fmt = audio_fmt if audio_fmt in ["mp4", "mkv", "webm"] else "mp4"
                 output_path, file_size = await engine_service.execute_download(
                     download_id=item_id,
                     url=url,
@@ -236,7 +237,8 @@ class QueueManager:
                     download_mode=mode,
                     audio_format=audio_fmt,
                     on_progress=on_progress,
-                    on_stage=on_stage
+                    on_stage=on_stage,
+                    video_format=video_fmt
                 )
             DownloadRepository.mark_completed(item_id, output_path, file_size)
             await self.broadcast("download_completed", {
@@ -256,7 +258,13 @@ class QueueManager:
                 await self.broadcast("download_cancelled", {"id": item_id, "status": "cancelled", "stage": "cancelled"})
             else:
                 DownloadRepository.mark_failed(item_id, err_msg)
-                await self.broadcast("download_failed", {"id": item_id, "error": err_msg, "status": "failed", "stage": "failed"})
+                await self.broadcast("download_failed", {
+                    "id": item_id,
+                    "error": err_msg,
+                    "error_message": err_msg,
+                    "status": "failed",
+                    "stage": "failed"
+                })
 
     async def cancel(self, download_id: str) -> bool:
         engine_service.cancel_download(download_id)

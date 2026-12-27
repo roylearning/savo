@@ -51,6 +51,16 @@ class VideoMetadataResponse(BaseModel):
     upload_date: Optional[str] = None
     available_resolutions: List[ResolutionOption]
     raw_formats_count: int
+    codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    audio_channels: Optional[str] = None
+    color_space: Optional[str] = None
+    aspect_ratio: Optional[str] = None
+    subtitles: List[str] = Field(default_factory=list)
+    description: Optional[str] = None
+    avg_bitrate_mbps: Optional[float] = None
+    peak_bitrate_mbps: Optional[float] = None
+    bitrate_curve: Optional[List[Dict[str, Any]]] = None
 
 
 class DownloadCreateRequest(BaseModel):
@@ -62,6 +72,7 @@ class DownloadCreateRequest(BaseModel):
     selected_quality: str = "best"
     download_mode: str = "original"
     audio_format: str = "mp3"
+    video_format: Optional[str] = None
 
 
 class ClipCreateRequest(BaseModel):
@@ -99,8 +110,8 @@ class ClipCreateRequest(BaseModel):
     @classmethod
     def validate_audio_format(cls, v: str) -> str:
         clean = (v or "mp3").lower().strip()
-        if clean not in ["mp3", "m4a", "wav"]:
-            raise ValueError("audio_format must be one of 'mp3', 'm4a', or 'wav'.")
+        if clean not in ["mp3", "m4a", "wav", "flac"]:
+            raise ValueError("audio_format must be one of 'mp3', 'm4a', 'wav', or 'flac'.")
         return clean
 
 
