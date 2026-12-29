@@ -11,12 +11,15 @@ import {
   Clock,
   Cloud,
   Home,
+  LogIn,
+  LogOut,
   Menu,
   Scissors,
   Settings,
   X,
 } from 'lucide-react';
 import type { NavSection, ThemePreference } from '../types/savo';
+import type { AuthUser } from '../services/savoApi';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
 interface NavbarProps {
@@ -26,6 +29,11 @@ interface NavbarProps {
   resolvedTheme?: 'light' | 'dark';
   onThemeChange: (next: ThemePreference) => void;
   reduceMotion: boolean;
+  user?: AuthUser | null;
+  authRequired?: boolean;
+  showSignIn?: boolean;
+  onOpenAuth?: () => void;
+  onLogout?: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -156,6 +164,11 @@ export function Navbar({
   themePreference,
   onThemeChange,
   reduceMotion,
+  user = null,
+  authRequired = false,
+  showSignIn = false,
+  onOpenAuth,
+  onLogout,
 }: NavbarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [canHover, setCanHover] = useState(false);
@@ -215,8 +228,30 @@ export function Navbar({
             ))}
           </nav>
 
-          {/* Right Theme Control + Mobile Toggle */}
+          {/* Right Account Control + Theme Control + Mobile Toggle */}
           <div className="flex shrink-0 items-center gap-2">
+            {user && user.id !== 'local' && onLogout ? (
+              <button
+                type="button"
+                onClick={onLogout}
+                title={`Signed in as ${user.email} — Sign out`}
+                aria-label={`Sign out ${user.email}`}
+                className="savo-btn-glass hidden h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium sm:inline-flex"
+              >
+                <span className="max-w-[110px] truncate">{user.display_name || user.email.split('@')[0]}</span>
+                <LogOut className="h-3.5 w-3.5 shrink-0" />
+              </button>
+            ) : (authRequired || showSignIn) && onOpenAuth ? (
+              <button
+                type="button"
+                onClick={onOpenAuth}
+                aria-label="Sign in"
+                className="savo-btn-glass inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-xs font-medium"
+              >
+                <LogIn className="h-3.5 w-3.5 shrink-0" />
+                <span>Sign In</span>
+              </button>
+            ) : null}
             <ThemeSwitcher
               value={themePreference}
               onChange={onThemeChange}

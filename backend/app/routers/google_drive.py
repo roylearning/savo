@@ -17,7 +17,7 @@ from ..google_drive import (
     GoogleDriveAuthError,
     GoogleDriveConfigError,
 )
-from ..security import check_rate_limit
+from ..security import check_rate_limit, pick_postmessage_origin
 
 router = APIRouter(prefix="/api/google-drive", tags=["google-drive"])
 
@@ -100,6 +100,7 @@ async def google_drive_oauth_callback(
     error: Optional[str] = Query(None),
 ):
     """Receives Google OAuth 2.0 authorization code and stores DPAPI-encrypted refresh/access tokens."""
+    target_origin = pick_postmessage_origin()
     if error:
         safe_err = html.escape(error)
         return HTMLResponse(
@@ -111,7 +112,7 @@ async def google_drive_oauth_callback(
 <h2 style="color:#f87171;margin-top:0;">Google Drive Connection Cancelled</h2>
 <p style="font-size:14px;color:#d4d4d8;">Google returned error: <code>{safe_err}</code></p>
 <button onclick="window.close()" style="margin-top:14px;padding:10px 18px;border-radius:10px;border:none;background:#eab308;color:#09090b;font-weight:700;cursor:pointer;">Close Window</button>
-<script>if(window.opener){{window.opener.postMessage({{type:'savo_gdrive_oauth',success:false,error:{error!r}}},'*');}}</script>
+<script>if(window.opener){{window.opener.postMessage({{type:'savo_gdrive_oauth',success:false,error:{error!r}}},'{target_origin}');}}</script>
 </div></body></html>""",
         )
 
@@ -130,7 +131,7 @@ async def google_drive_oauth_callback(
 <p style="font-size:14px;color:#d4d4d8;">Connected as <strong>{email_txt}</strong>. You can return to SAVO now.</p>
 <button onclick="window.close()" style="margin-top:14px;padding:10px 18px;border-radius:10px;border:none;background:#eab308;color:#09090b;font-weight:700;cursor:pointer;">Return to SAVO</button>
 <script>
-try{{if(window.opener){{window.opener.postMessage({{type:'savo_gdrive_oauth',success:true,google_email:{(res.get("google_email") or "")!r}}},'*');}}}}catch(e){{}}
+try{{if(window.opener){{window.opener.postMessage({{type:'savo_gdrive_oauth',success:true,google_email:{(res.get("google_email") or "")!r}}},'{target_origin}');}}}}catch(e){{}}
 setTimeout(function(){{window.close();}}, 1200);
 </script>
 </div></body></html>""",
@@ -146,7 +147,7 @@ setTimeout(function(){{window.close();}}, 1200);
 <h2 style="color:#f87171;margin-top:0;">Google Drive Authorization Failed</h2>
 <p style="font-size:14px;color:#d4d4d8;">{safe_msg}</p>
 <button onclick="window.close()" style="margin-top:14px;padding:10px 18px;border-radius:10px;border:none;background:#eab308;color:#09090b;font-weight:700;cursor:pointer;">Close</button>
-<script>if(window.opener){{window.opener.postMessage({{type:'savo_gdrive_oauth',success:false,error:{str(e)!r}}},'*');}}</script>
+<script>if(window.opener){{window.opener.postMessage({{type:'savo_gdrive_oauth',success:false,error:{str(e)!r}}},'{target_origin}');}}</script>
 </div></body></html>""",
         )
 

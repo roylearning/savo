@@ -24,19 +24,126 @@ SAVO_MAX_BODY_BYTES = int(os.environ.get("SAVO_MAX_BODY_BYTES", "1048576"))  # 1
 _rate_limits: Dict[str, List[float]] = {}
 
 
+def _env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_public_mode() -> bool:
+    """Explicit opt-in flag for public internet deployments."""
+    return _env_truthy("SAVO_PUBLIC_MODE", default=False)
+
+
 def is_auth_enabled() -> bool:
-    """Returns True if a server-side API secret is configured."""
-    return bool(SAVO_API_KEY)
+    """Returns True when public mode is enabled OR a master SAVO_API_KEY is configured."""
+    current_key = os.environ.get("SAVO_API_KEY", "").strip() or SAVO_API_KEY
+    return is_public_mode() or bool(current_key)
+
+
+def is_local_auto_auth_allowed(request: Optional[Request] = None) -> bool:
+    """
+    Strictly controls desktop auto-login fallback:
+    - Always FALSE in SAVO_PUBLIC_MODE.
+    - Always FALSE when SAVO_API_KEY is configured.
+    - Always FALSE when SAVO_ALLOW_LOCAL_AUTO_AUTH is explicitly set to false/0/no.
+    - Always FALSE when reverse-proxy forwarding headers are present (prevents proxy localhost bypass!).
+    - Otherwise TRUE only when client peer address is a direct loopback socket.
+    """
+    if is_public_mode():
+        return False
+    current_key = os.environ.get("SAVO_API_KEY", "").strip() or SAVO_API_KEY
+    if current_key:
+        return False
+    if not _env_truthy("SAVO_ALLOW_LOCAL_AUTO_AUTH", default=True):
+        return False
+    if request is None:
+        return False
+    if (
+        request.headers.get("x-forwarded-for")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("forwarded")
+    ):
+        return False
+    client_host = request.client.host if request.client else "unknown"
+    return client_host in {"127.0.0.1", "localhost", "::1", "testclient"}
+
+
+def get_client_ip(request: Request) -> str:
+    """
+    Returns validated client IP address, trusting X-Forwarded-For / X-Real-IP ONLY when
+    SAVO_TRUST_PROXY_HEADERS=true AND the immediate peer is a trusted proxy.
+    """
+    peer_ip = request.client.host if request.client else "unknown"
+    if not _env_truthy("SAVO_TRUST_PROXY_HEADERS", default=False):
+        return peer_ip
+
+    trusted_raw = os.environ.get("SAVO_TRUSTED_PROXIES", "127.0.0.1,::1")
+    trusted_set = {t.strip() for t in trusted_raw.split(",") if t.strip()}
+    if peer_ip not in trusted_set and "*" not in trusted_set:
+        return peer_ip
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        candidate = xff.split(",")[0].strip()
+        try:
+            ipaddress.ip_address(candidate)
+            return candidate
+        except ValueError:
+            pass
+
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        try:
+            ipaddress.ip_address(xri)
+            return xri
+        except ValueError:
+            pass
+
+    return peer_ip
+
+
+def get_allowed_origins_list() -> List[str]:
+    origins = [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+        "https://roylearning.github.io",
+    ]
+    env_origins = os.environ.get("CORS_ORIGINS", "")
+    if env_origins and env_origins.strip() != "*":
+        for orig in env_origins.split(","):
+            cleaned = orig.strip().rstrip("/")
+            if cleaned and cleaned not in origins:
+                origins.append(cleaned)
+    return origins
+
+
+def pick_postmessage_origin(preferred_origin: Optional[str] = None) -> str:
+    """Return an explicit, allow-listed origin for OAuth popup postMessage (never blind '*')."""
+    allowed = get_allowed_origins_list()
+    if preferred_origin:
+        clean = preferred_origin.strip().rstrip("/")
+        if clean in allowed:
+            return clean
+    env_frontend = os.environ.get("SAVO_FRONTEND_ORIGIN", "").strip().rstrip("/")
+    if env_frontend and env_frontend in allowed:
+        return env_frontend
+    return allowed[0] if allowed else "http://127.0.0.1:3000"
 
 
 def verify_api_key(provided_key: Optional[str]) -> bool:
     """Constant-time comparison against configured server master secret."""
-    if not is_auth_enabled():
-        # Local development / single-user desktop mode without key configured
-        return True
+    current_key = os.environ.get("SAVO_API_KEY", "").strip() or SAVO_API_KEY
+    if not current_key:
+        return not is_public_mode()
     if not provided_key or not isinstance(provided_key, str):
         return False
-    return hmac.compare_digest(provided_key.strip(), SAVO_API_KEY)
+    return hmac.compare_digest(provided_key.strip(), current_key)
 
 
 def verify_token(provided_token: Optional[str], expected_token: Optional[str]) -> bool:
@@ -92,9 +199,9 @@ def require_api_key(
 
 def check_rate_limit(request: Request) -> bool:
     """
-    In-memory rate limiter per client IP.
+    In-memory rate limiter per validated client IP (proxy-header aware).
     """
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     now = time.time()
     cutoff = now - 60.0
 

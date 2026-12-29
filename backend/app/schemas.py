@@ -236,6 +236,20 @@ class UserProfileResponse(BaseModel):
     storage_limit_bytes: int
     storage_used_bytes: int
     created_at: str
+    display_name: Optional[str] = None
+    avatar_url: Optional[str] = None
+    auth_provider: Optional[str] = "local"
+
+
+class GoogleIdTokenRequest(BaseModel):
+    id_token: str = Field(..., min_length=20, description="Signed Google OIDC ID token")
+
+
+class AuthConfigResponse(BaseModel):
+    public_mode: bool
+    auth_required: bool
+    local_auto_auth: bool
+    google_login_enabled: bool
 
 
 class AuthTokenResponse(BaseModel):

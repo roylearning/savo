@@ -20,7 +20,7 @@ import {
   formatFileSize,
   parseDurationInput,
 } from '../utils/mediaParser';
-import { savoApi, type BackendLocalClipSource } from '../services/savoApi';
+import { resolveMediaUrl, savoApi, type BackendLocalClipSource } from '../services/savoApi';
 import { MOCK_VIDEO_CATALOG } from '../data/mockCatalog';
 import { LiquidSegmentedControl } from './LiquidSegmentedControl';
 
@@ -198,8 +198,10 @@ export function ClipCutterSection({
   const hasLocalVideo = Boolean(localSource?.available && localSource.stream_url);
   const activeLocalUrl = hasLocalVideo
     ? useTranscodeProxy && localSource?.transcode_url
-      ? localSource.transcode_url
+      ? resolveMediaUrl(localSource.transcode_url)
       : localSource?.stream_url
+        ? resolveMediaUrl(localSource.stream_url)
+        : null
     : null;
 
   // Actual duration reported by local <video> / ffprobe / YouTube player takes precedence over metadata
@@ -1014,7 +1016,7 @@ export function ClipCutterSection({
           >
             {hasLocalVideo && localSource?.filmstrip_url && !filmstripFailed ? (
               <img
-                src={localSource.filmstrip_url}
+                src={resolveMediaUrl(localSource.filmstrip_url)}
                 alt=""
                 aria-hidden="true"
                 onError={() => setFilmstripFailed(true)}

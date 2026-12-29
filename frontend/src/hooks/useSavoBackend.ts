@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  resolveWsUrl,
   savoApi,
   type BackendDownloadItem,
   type BackendDriveStatus,
@@ -56,12 +57,14 @@ function formatStageLabel(stage?: string, message?: string, speed?: string, eta?
 }
 
 export function useSavoBackend(callbacks?: {
+  enabled?: boolean;
   onDownloadCompleted?: (item: Record<string, unknown>) => void;
   onDownloadFailed?: (message: string) => void;
   onDownloadCancelled?: (id: string | null) => void;
   onDriveCompleted?: (upload: Record<string, unknown>) => void;
   onDriveFailed?: (message: string) => void;
 }) {
+  const enabled = callbacks?.enabled ?? true;
   const [backendOnline, setBackendOnline] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [historyItems, setHistoryItems] = useState<BackendDownloadItem[]>([]);
@@ -133,10 +136,18 @@ export function useSavoBackend(callbacks?: {
     }
   }, [refreshHistory, refreshQueue, refreshDrive]);
 
-  // Initial load
+  // Initial load (skipped and cleared until authenticated in public mode)
   useEffect(() => {
+    if (!enabled) {
+      setHistoryItems([]);
+      setQueueItems([]);
+      setDriveStatus(null);
+      setDriveUploads([]);
+      setSystemStatus(null);
+      return;
+    }
     void refreshAll();
-  }, [refreshAll]);
+  }, [enabled, refreshAll]);
 
   // Helper to sync activeDownload against authoritative backend record (WS reconnect / polling safety net)
   const syncActiveDownloadFromBackend = useCallback(async () => {
@@ -192,6 +203,10 @@ export function useSavoBackend(callbacks?: {
 
   // WebSocket live connection with automatic reconnection
   useEffect(() => {
+    if (!enabled) {
+      setWsConnected(false);
+      return;
+    }
     let closed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -199,8 +214,7 @@ export function useSavoBackend(callbacks?: {
 
     const connect = () => {
       if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${proto}://${window.location.host}/api/ws`;
+      const url = resolveWsUrl('/api/ws');
       try {
         ws = new WebSocket(url);
       } catch {
@@ -409,32 +423,32 @@ export function useSavoBackend(callbacks?: {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
-  }, [refreshQueue, refreshHistory, refreshDrive, syncActiveDownloadFromBackend]);
+  }, [enabled, refreshQueue, refreshHistory, refreshDrive, syncActiveDownloadFromBackend]);
 
   // Safety-net sync while a specific download is actively running (handles missed WS events)
   useEffect(() => {
-    if (activeDownload.status !== 'downloading' || !activeDownload.id) return;
+    if (!enabled || activeDownload.status !== 'downloading' || !activeDownload.id) return;
     const timer = window.setInterval(() => {
       void syncActiveDownloadFromBackend();
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [activeDownload.status, activeDownload.id, syncActiveDownloadFromBackend]);
+  }, [enabled, activeDownload.status, activeDownload.id, syncActiveDownloadFromBackend]);
 
   // Light safety-net sync ONLY when WS is disconnected and an upload is actively running
   const hasActiveDriveUpload = driveUploads.some(
     (u) => u.status === 'uploading' || u.status === 'queued',
   );
   useEffect(() => {
-    if (!hasActiveDriveUpload || wsConnected) return;
+    if (!enabled || !hasActiveDriveUpload || wsConnected) return;
     const timer = window.setInterval(() => {
       void refreshDrive();
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [hasActiveDriveUpload, wsConnected, refreshDrive]);
+  }, [enabled, hasActiveDriveUpload, wsConnected, refreshDrive]);
 
   // Fallback HTTP polling ONLY when WebSocket is disconnected (throttled when tab is hidden)
   useEffect(() => {
-    if (wsConnected) return;
+    if (!enabled || wsConnected) return;
     let timer: number | null = null;
 
     const schedule = () => {
@@ -470,7 +484,7 @@ export function useSavoBackend(callbacks?: {
       if (timer) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [wsConnected, refreshQueue, refreshHistory, refreshDrive, syncActiveDownloadFromBackend]);
+  }, [enabled, wsConnected, refreshQueue, refreshHistory, refreshDrive, syncActiveDownloadFromBackend]);
 
   return {
     backendOnline,

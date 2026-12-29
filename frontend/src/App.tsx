@@ -22,11 +22,16 @@ import {
 import {
   backendValueToResolution,
   formatSecondsToHMS,
+  getSessionToken,
+  isTrustedAuthMessageOrigin,
   mapBackendDownloadToRecord,
   mapBackendMetadataToVideo,
   mapBackendUploadToDriveItem,
   resolutionToBackendValue,
   savoApi,
+  setSessionToken,
+  type AuthConfig,
+  type AuthUser,
 } from './services/savoApi';
 import { useSavoBackend } from './hooks/useSavoBackend';
 import {
@@ -39,6 +44,7 @@ import { isValidThemePreference, resolveEffectiveTheme } from './utils/theme';
 import { useLiquidGlassPointer } from './utils/liquidGlassPointer';
 import { CinematicBackdrop } from './components/CinematicBackdrop';
 import { Navbar } from './components/Navbar';
+import { AuthModal } from './components/AuthModal';
 import { HomeSection } from './components/HomeSection';
 import { AnalyzerSection } from './components/AnalyzerSection';
 import { ClipCutterSection } from './components/ClipCutterSection';
@@ -154,10 +160,21 @@ export default function App() {
     return null;
   });
   const [toast, setToast] = useState<string | null>(null);
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const authAllowed = authChecked && (!authConfig?.auth_required || Boolean(authUser));
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const settingsHydratedRef = useRef(false);
+  const pendingLoginOriginRef = useRef<string | null>(null);
+  const pendingDriveOriginRef = useRef<string | null>(null);
+  const loginPopupPollRef = useRef<number | null>(null);
   const autoBackedUpIdsRef = useRef<Set<string>>(new Set());
   const autoBackupConfigRef = useRef({
     enabled: false,
@@ -193,6 +210,7 @@ export default function App() {
   );
 
   const backend = useSavoBackend({
+    enabled: authAllowed,
     onDownloadCompleted: (data) => {
       setErrorMsg(null);
       showToast('Saved to History');
@@ -297,9 +315,69 @@ export default function App() {
     [backend.activeDownload],
   );
 
+  // Bootstrap auth state: fetch public capability flags and current session
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const cfg = await savoApi.getAuthConfig();
+        if (cancelled) return;
+        setAuthConfig(cfg);
+        const shouldProbeMe = cfg.local_auto_auth || Boolean(getSessionToken()) || cfg.auth_required;
+        if (shouldProbeMe) {
+          try {
+            const me = await savoApi.getMe();
+            if (!cancelled) {
+              setAuthUser(me);
+              setSessionExpired(false);
+              setAuthError(null);
+            }
+          } catch {
+            if (!cancelled) {
+              setSessionToken(null);
+              setAuthUser(null);
+              if (cfg.auth_required) {
+                setAuthModalOpen(true);
+              }
+            }
+          }
+        }
+      } catch {
+        // Backend offline or unreachable: keep UI interactive in local fallback mode
+        if (!cancelled) {
+          setAuthConfig({
+            public_mode: false,
+            auth_required: false,
+            local_auto_auth: false,
+            google_login_enabled: false,
+          });
+        }
+      } finally {
+        if (!cancelled) setAuthChecked(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // React to 401 responses on protected endpoints
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setSessionToken(null);
+      setAuthUser(null);
+      setSessionExpired(true);
+      setAuthError(null);
+      setAuthModalOpen(true);
+      settingsHydratedRef.current = false;
+    };
+    window.addEventListener('savo:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('savo:unauthorized', onUnauthorized);
+  }, []);
+
   // Hydrate server-backed defaults once backend is reachable (preserves local UI theme prefs)
   useEffect(() => {
-    if (!backend.backendOnline || settingsHydratedRef.current) return;
+    if (!authAllowed || !backend.backendOnline || settingsHydratedRef.current) return;
     settingsHydratedRef.current = true;
     Promise.all([
       savoApi.getUserSettings().catch(() => null),
@@ -322,23 +400,133 @@ export default function App() {
         return next;
       });
     });
-  }, [backend.backendOnline]);
+  }, [authAllowed, backend.backendOnline]);
 
-  // Listen for OAuth popup completion callback
+  // Listen for OAuth popup completion callbacks (Google Drive & Google Login)
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
-      const data = evt.data as { type?: string; success?: boolean; google_email?: string; error?: string } | null;
-      if (!data || data.type !== 'savo_gdrive_oauth') return;
-      if (data.success) {
-        void backend.refreshDrive();
-        showToast(data.google_email ? `Connected ${data.google_email}` : 'Google Drive connected');
-      } else if (data.error) {
-        showToast(`Drive auth failed: ${data.error}`);
+      const data = evt.data as {
+        type?: string;
+        success?: boolean;
+        google_email?: string;
+        error?: string;
+        token?: string;
+        user?: AuthUser;
+      } | null;
+      if (!data) return;
+
+      if (data.type === 'savo_gdrive_oauth') {
+        if (!isTrustedAuthMessageOrigin(evt.origin, pendingDriveOriginRef.current)) return;
+        pendingDriveOriginRef.current = null;
+        if (data.success) {
+          void backend.refreshDrive();
+          showToast(data.google_email ? `Connected ${data.google_email}` : 'Google Drive connected');
+        } else if (data.error) {
+          showToast(`Drive auth failed: ${data.error}`);
+        }
+      } else if (data.type === 'savo_google_login') {
+        if (!isTrustedAuthMessageOrigin(evt.origin, pendingLoginOriginRef.current)) return;
+        pendingLoginOriginRef.current = null;
+        if (loginPopupPollRef.current) {
+          window.clearInterval(loginPopupPollRef.current);
+          loginPopupPollRef.current = null;
+        }
+        if (data.success && data.token && data.user) {
+          setSessionToken(data.token);
+          setAuthUser(data.user);
+          setSessionExpired(false);
+          setAuthError(null);
+          setAuthModalOpen(false);
+          settingsHydratedRef.current = false;
+          void backend.refreshAll();
+          showToast(`Signed in as ${data.user.display_name || data.user.email}`);
+        } else if (data.error) {
+          setAuthError(data.error);
+        }
       }
     };
     window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [backend.refreshDrive, showToast]);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      if (loginPopupPollRef.current) {
+        window.clearInterval(loginPopupPollRef.current);
+        loginPopupPollRef.current = null;
+      }
+    };
+  }, [backend.refreshDrive, backend.refreshAll, showToast]);
+
+  const handleStartGoogleLogin = useCallback(async () => {
+    setAuthError(null);
+    const res = await savoApi.startGoogleLogin();
+    try {
+      pendingLoginOriginRef.current = new URL(res.redirect_uri).origin;
+    } catch {
+      pendingLoginOriginRef.current = null;
+    }
+    const popup = window.open(res.auth_url, 'savo_google_login', 'width=520,height=660');
+    if (!popup) {
+      throw new Error('Popup blocked. Allow popups for this site and try again.');
+    }
+    // Fallback sync if popup closes after setting the session cookie without delivering postMessage
+    if (loginPopupPollRef.current) {
+      window.clearInterval(loginPopupPollRef.current);
+    }
+    loginPopupPollRef.current = window.setInterval(() => {
+      if (!popup.closed) return;
+      if (loginPopupPollRef.current) {
+        window.clearInterval(loginPopupPollRef.current);
+        loginPopupPollRef.current = null;
+      }
+      void savoApi
+        .getMe()
+        .then((me) => {
+          if (me && me.id !== 'local') {
+            setAuthUser(me);
+            setSessionExpired(false);
+            setAuthError(null);
+            setAuthModalOpen(false);
+            settingsHydratedRef.current = false;
+            void backend.refreshAll();
+            showToast(`Signed in as ${me.display_name || me.email}`);
+          }
+        })
+        .catch(() => {});
+    }, 500);
+  }, [backend.refreshAll, showToast]);
+
+  const handleAuthenticated = useCallback(
+    (user: AuthUser, token: string) => {
+      setSessionToken(token);
+      setAuthUser(user);
+      setSessionExpired(false);
+      setAuthError(null);
+      setAuthModalOpen(false);
+      settingsHydratedRef.current = false;
+      void backend.refreshAll();
+      showToast(`Signed in as ${user.display_name || user.email}`);
+    },
+    [backend.refreshAll, showToast],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await savoApi.logout();
+    } catch {
+      // Ignore network errors while clearing local session
+    }
+    setSessionToken(null);
+    setAuthUser(null);
+    setSessionExpired(false);
+    setAuthError(null);
+    setActiveVideo(null);
+    setUrlInput('');
+    settingsHydratedRef.current = false;
+    backend.setActiveDownload({ id: null, status: 'idle', progress: 0, label: '' });
+    if (authConfig?.auth_required) {
+      setAuthModalOpen(true);
+    }
+    showToast('Signed out');
+  }, [authConfig?.auth_required, backend.setActiveDownload, showToast]);
 
   const commitSection = useCallback((next: NavSection) => {
     setNavState((prev) => {
@@ -611,6 +799,11 @@ export default function App() {
   const handleConnectDrive = useCallback(async () => {
     try {
       const oauth = await savoApi.startGoogleDriveOAuth();
+      try {
+        pendingDriveOriginRef.current = new URL(oauth.redirect_uri).origin;
+      } catch {
+        pendingDriveOriginRef.current = null;
+      }
       window.open(oauth.auth_url, 'savo_gdrive_oauth', 'width=520,height=660');
       showToast('Complete Google sign-in in the popup window');
     } catch (err) {
@@ -793,6 +986,16 @@ export default function App() {
             resolvedTheme={resolvedTheme}
             onThemeChange={handleThemeChange}
             reduceMotion={effectiveReduceMotion}
+            user={authUser}
+            authRequired={Boolean(authConfig?.auth_required)}
+            showSignIn={Boolean(authConfig?.auth_required || authConfig?.google_login_enabled)}
+            onOpenAuth={() => {
+              setAuthError(null);
+              setAuthModalOpen(true);
+            }}
+            onLogout={() => {
+              void handleLogout();
+            }}
           />
 
           <AnimatePresence initial={false}>
@@ -940,6 +1143,17 @@ export default function App() {
             <span>Simulated media preview</span>
           </footer>
         </div>
+
+        <AuthModal
+          open={authModalOpen}
+          dismissible={!authConfig?.auth_required || Boolean(authUser)}
+          googleLoginEnabled={Boolean(authConfig?.google_login_enabled)}
+          sessionExpired={sessionExpired}
+          externalError={authError}
+          onClose={() => setAuthModalOpen(false)}
+          onAuthenticated={handleAuthenticated}
+          onStartGoogleLogin={handleStartGoogleLogin}
+        />
 
         <AnimatePresence>
           {toast && (

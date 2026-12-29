@@ -88,27 +88,43 @@ def clear_failed_logins(identifier: str) -> None:
     _failed_logins.pop(identifier, None)
 
 
-def set_auth_cookie(response: Response, session_token: str) -> None:
-    """Sets a secure HTTP-only session cookie compatible with cross-origin deployments."""
-    # Use SameSite=None and Secure=True for cross-origin frontend (GitHub Pages -> API)
+GOOGLE_ONLY_PASSWORD_MARKER = "!google-oauth-only!"
+
+
+def is_google_only_hash(stored_hash: Optional[str]) -> bool:
+    return bool(stored_hash == GOOGLE_ONLY_PASSWORD_MARKER)
+
+
+def set_auth_cookie(response: Response, session_token: str, request: Optional[Request] = None) -> None:
+    """Sets an HTTP-only session cookie appropriate for HTTPS public or HTTP local mode."""
+    use_secure = sec.is_public_mode()
+    if request is not None:
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+        if proto == "https":
+            use_secure = True
     response.set_cookie(
         key=COOKIE_NAME,
         value=session_token,
         max_age=SESSION_DURATION_SECONDS,
         httponly=True,
-        secure=True,
-        samesite="none",
+        secure=use_secure,
+        samesite="none" if use_secure else "lax",
         path="/"
     )
 
 
-def clear_auth_cookie(response: Response) -> None:
+def clear_auth_cookie(response: Response, request: Optional[Request] = None) -> None:
     """Clears the session cookie on logout."""
+    use_secure = sec.is_public_mode()
+    if request is not None:
+        proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+        if proto == "https":
+            use_secure = True
     response.delete_cookie(
         key=COOKIE_NAME,
         httponly=True,
-        secure=True,
-        samesite="none",
+        secure=use_secure,
+        samesite="none" if use_secure else "lax",
         path="/"
     )
 
@@ -120,12 +136,7 @@ def extract_session_token(
     token: Optional[str] = Query(None),
     session_token: Optional[str] = Query(None)
 ) -> Optional[str]:
-    # 1. HTTP-Only Cookie
-    cookie_token = request.cookies.get(COOKIE_NAME)
-    if isinstance(cookie_token, str) and cookie_token.strip():
-        return cookie_token.strip()
-
-    # 2. Authorization Header (Bearer token)
+    # 1. Explicit Authorization Header (Bearer token) takes precedence over ambient cookies
     raw_auth = request.headers.get("authorization")
     if raw_auth and raw_auth.strip():
         auth = raw_auth.strip()
@@ -138,12 +149,17 @@ def extract_session_token(
             return auth[7:].strip()
         return auth
 
-    # 3. Custom Header
+    # 2. Explicit Custom Header
     raw_custom = request.headers.get("x-savo-session-token")
     if raw_custom and raw_custom.strip():
         return raw_custom.strip()
     if isinstance(x_savo_session_token, str) and x_savo_session_token.strip():
         return x_savo_session_token.strip()
+
+    # 3. HTTP-Only Cookie
+    cookie_token = request.cookies.get(COOKIE_NAME)
+    if isinstance(cookie_token, str) and cookie_token.strip():
+        return cookie_token.strip()
 
     # 4. Query Parameter (for direct browser file streaming)
     query_token = request.query_params.get("token") or request.query_params.get("session_token")
@@ -197,13 +213,9 @@ def get_current_user(
             if user:
                 return user
 
-    # Backward compatibility: Single-user local desktop Windows mode
-    savo_api_key = os.environ.get("SAVO_API_KEY", "").strip() or sec.SAVO_API_KEY
-    client_host = request.client.host if request.client else "unknown"
-    is_local_client = client_host in {"127.0.0.1", "localhost", "::1", "testclient"}
-
-    if not savo_api_key and is_local_client:
-        # Running locally without master key: fallback to local developer identity
+    # Backward compatibility: Single-user local desktop Windows mode ONLY when explicitly permitted
+    # and never behind a reverse proxy or in SAVO_PUBLIC_MODE.
+    if sec.is_local_auto_auth_allowed(request):
         return {
             "id": "local",
             "email": "local@savo.dev",
@@ -248,16 +260,21 @@ def require_admin_user(
     if user and user.get("role") == "admin":
         return user
 
-    # 3. Local desktop mode fallback
-    client_host = request.client.host if request.client else "unknown"
-    is_local_client = client_host in {"127.0.0.1", "localhost", "::1", "testclient"}
-    if not master_key and is_local_client:
+    # 3. Local desktop mode fallback (blocked in public mode and behind reverse proxies)
+    if sec.is_local_auto_auth_allowed(request):
         return {
             "id": "local",
             "email": "local@savo.dev",
             "role": "admin",
             "storage_limit_bytes": 1099511627776
         }
+
+    if not user:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required. Please log in or register an account.",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
 
     raise HTTPException(
         status_code=403,

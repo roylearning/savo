@@ -174,11 +174,130 @@ export interface BackendSystemStatus {
   free_disk_space_gb: number;
 }
 
+const RAW_API_BASE =
+  (import.meta as { env?: { VITE_API_BASE_URL?: string } }).env?.VITE_API_BASE_URL ?? '';
+export const API_BASE_URL = RAW_API_BASE.trim().replace(/\/+$/, '');
+const SESSION_TOKEN_KEY = 'savo_session_token_v1';
+
+export interface AuthConfig {
+  public_mode: boolean;
+  auth_required: boolean;
+  local_auto_auth: boolean;
+  google_login_enabled: boolean;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  role: string;
+  storage_limit_bytes: number;
+  storage_used_bytes: number;
+  created_at: string;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  auth_provider?: string | null;
+}
+
+export interface AuthTokenPayload {
+  user: AuthUser;
+  token: string;
+  expires_at: number;
+}
+
+export function getSessionToken(): string | null {
+  try {
+    return window.localStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setSessionToken(token: string | null): void {
+  try {
+    if (token && token.trim()) {
+      window.localStorage.setItem(SESSION_TOKEN_KEY, token.trim());
+    } else {
+      window.localStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+}
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+export function resolveMediaUrl(path: string): string {
+  const full = resolveApiUrl(path);
+  const tok = getSessionToken();
+  if (!tok) return full;
+  const sep = full.includes('?') ? '&' : '?';
+  return `${full}${sep}token=${encodeURIComponent(tok)}`;
+}
+
+export function resolveWsUrl(path = '/api/ws'): string {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  let base: string;
+  if (API_BASE_URL) {
+    base = API_BASE_URL.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:') + normalized;
+  } else {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    base = `${proto}//${window.location.host}${normalized}`;
+  }
+  const tok = getSessionToken();
+  if (!tok) return base;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}token=${encodeURIComponent(tok)}`;
+}
+
+export function isTrustedAuthMessageOrigin(
+  eventOrigin: string,
+  extraAllowedOrigin?: string | null,
+): boolean {
+  if (!eventOrigin) return false;
+  if (eventOrigin === window.location.origin) return true;
+  if (extraAllowedOrigin) {
+    try {
+      if (eventOrigin === new URL(extraAllowedOrigin).origin) return true;
+    } catch {
+      // Ignore malformed extra origin
+    }
+  }
+  if (API_BASE_URL) {
+    try {
+      if (eventOrigin === new URL(API_BASE_URL).origin) return true;
+    } catch {
+      return false;
+    }
+  }
+  // In local Vite proxy development (3000 <-> 8000), accept callbacks from local loopback backend only
+  const localHosts = new Set(['127.0.0.1', 'localhost']);
+  try {
+    const evtUrl = new URL(eventOrigin);
+    if (
+      localHosts.has(window.location.hostname) &&
+      localHosts.has(evtUrl.hostname) &&
+      evtUrl.protocol === window.location.protocol &&
+      (evtUrl.port === '8000' || evtUrl.port === window.location.port)
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const tok = getSessionToken();
+  const res = await fetch(resolveApiUrl(path), {
     credentials: 'include',
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -201,6 +320,15 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
         // Ignore parse failures
       }
     }
+    if (
+      res.status === 401 &&
+      !path.startsWith('/api/auth/me') &&
+      !path.startsWith('/api/auth/login') &&
+      !path.startsWith('/api/auth/register') &&
+      !path.startsWith('/api/auth/google')
+    ) {
+      window.dispatchEvent(new CustomEvent('savo:unauthorized', { detail: { message } }));
+    }
     throw new Error(message);
   }
 
@@ -209,6 +337,38 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const savoApi = {
   health: () => apiRequest<{ status: string; app: string }>('/health'),
+
+  getAuthConfig: () => apiRequest<AuthConfig>('/api/auth/config'),
+
+  getMe: () => apiRequest<AuthUser>('/api/auth/me'),
+
+  startGoogleLogin: () =>
+    apiRequest<{ auth_url: string; redirect_uri: string; scopes: string[] }>(
+      `/api/auth/google/start?origin=${encodeURIComponent(window.location.origin)}`,
+    ),
+
+  loginWithGoogleIdToken: (idToken: string) =>
+    apiRequest<AuthTokenPayload>('/api/auth/google/token', {
+      method: 'POST',
+      body: JSON.stringify({ id_token: idToken }),
+    }),
+
+  loginWithEmail: (email: string, password: string) =>
+    apiRequest<AuthTokenPayload>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+
+  registerWithEmail: (email: string, password: string) =>
+    apiRequest<AuthTokenPayload>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+
+  logout: () =>
+    apiRequest<{ success: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
 
   analyzeUrl: (url: string) =>
     apiRequest<BackendVideoMetadata>('/api/analyze', {

@@ -94,6 +94,21 @@ def init_db():
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
 
+        # Additive Google OIDC migration on existing users table (zero data loss)
+        cursor.execute("PRAGMA table_info(users)")
+        user_cols = [row["name"] for row in cursor.fetchall()]
+        if "google_sub" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+        if "display_name" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN display_name TEXT")
+        if "avatar_url" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN avatar_url TEXT")
+        if "auth_provider" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT DEFAULT 'local'")
+        cursor.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL"
+        )
+
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -560,15 +575,31 @@ class UserRepository:
     """Repository for user account persistence."""
 
     @staticmethod
-    def create(email: str, password_hash: str, role: str = "user", storage_limit_bytes: int = 10737418240) -> Dict[str, Any]:
+    def create(
+        email: str,
+        password_hash: str,
+        role: str = "user",
+        storage_limit_bytes: int = 10737418240,
+        google_sub: Optional[str] = None,
+        display_name: Optional[str] = None,
+        avatar_url: Optional[str] = None,
+        auth_provider: str = "local",
+    ) -> Dict[str, Any]:
         user_id = "usr_" + uuid.uuid4().hex[:16]
         now = datetime.now(timezone.utc).isoformat()
         with get_db() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO users (id, email, password_hash, role, storage_limit_bytes, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (user_id, email.lower().strip(), password_hash, role, storage_limit_bytes, now, now))
+                INSERT INTO users (
+                    id, email, password_hash, role, storage_limit_bytes,
+                    google_sub, display_name, avatar_url, auth_provider,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                user_id, email.lower().strip(), password_hash, role, storage_limit_bytes,
+                google_sub, display_name, avatar_url, auth_provider, now, now
+            ))
             cursor.execute("""
                 INSERT OR IGNORE INTO user_settings (user_id, default_quality, default_mode, default_audio_format)
                 VALUES (?, 'best', 'original', 'mp3')
@@ -580,7 +611,12 @@ class UserRepository:
     def get_by_id(user_id: str) -> Optional[Dict[str, Any]]:
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, email, password_hash, role, storage_limit_bytes, created_at, updated_at FROM users WHERE id = ?", (user_id,))
+            cursor.execute("""
+                SELECT id, email, password_hash, role, storage_limit_bytes,
+                       google_sub, display_name, avatar_url, auth_provider,
+                       created_at, updated_at
+                FROM users WHERE id = ?
+            """, (user_id,))
             row = cursor.fetchone()
             return dict(row) if row else None
 
@@ -588,9 +624,50 @@ class UserRepository:
     def get_by_email(email: str) -> Optional[Dict[str, Any]]:
         with get_db() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, email, password_hash, role, storage_limit_bytes, created_at, updated_at FROM users WHERE email = ?", (email.lower().strip(),))
+            cursor.execute("""
+                SELECT id, email, password_hash, role, storage_limit_bytes,
+                       google_sub, display_name, avatar_url, auth_provider,
+                       created_at, updated_at
+                FROM users WHERE email = ?
+            """, (email.lower().strip(),))
             row = cursor.fetchone()
             return dict(row) if row else None
+
+    @staticmethod
+    def get_by_google_sub(google_sub: str) -> Optional[Dict[str, Any]]:
+        if not google_sub:
+            return None
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT id, email, password_hash, role, storage_limit_bytes,
+                       google_sub, display_name, avatar_url, auth_provider,
+                       created_at, updated_at
+                FROM users WHERE google_sub = ?
+            """, (google_sub.strip(),))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def link_google_account(
+        user_id: str,
+        google_sub: str,
+        display_name: Optional[str] = None,
+        avatar_url: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = datetime.now(timezone.utc).isoformat()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE users
+                SET google_sub = ?,
+                    display_name = COALESCE(?, display_name),
+                    avatar_url = COALESCE(?, avatar_url),
+                    updated_at = ?
+                WHERE id = ?
+            """, (google_sub.strip(), display_name, avatar_url, now, user_id))
+            conn.commit()
+        return UserRepository.get_by_id(user_id)
 
     @staticmethod
     def get_all(limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:

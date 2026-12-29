@@ -115,11 +115,13 @@ async def websocket_endpoint(
 ):
     if is_auth_enabled():
         header_key = websocket.headers.get("x-savo-api-key")
+        auth_header = websocket.headers.get("authorization", "")
+        bearer_tok = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
         cookie_session = websocket.cookies.get("savo_session")
-        t = token or session_token or cookie_session
+        t = token or session_token or bearer_tok or cookie_session
         is_valid_session = bool(t and SessionRepository.get(t))
-        cred = api_key or header_key
-        is_master = verify_api_key(cred)
+        cred = api_key or header_key or bearer_tok
+        is_master = bool(os.environ.get("SAVO_API_KEY", "").strip() and verify_api_key(cred))
 
         if not is_master and not is_valid_session:
             await websocket.close(code=4401, reason="Unauthorized: Valid account session or API secret required")
